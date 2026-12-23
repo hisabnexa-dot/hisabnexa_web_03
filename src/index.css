@@ -1,0 +1,247 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --brand-maroon: #8C0D18;
+    --brand-maroon-dark: #5C060E;
+    --brand-maroon-light: #A81724;
+    --surface-canvas: #FAF7F7;
+    --surface-card: #FFFFFF;
+    --surface-blush: #FDF2F3;
+    --border-hairline: #EFE3E4;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+  }
+
+  body {
+    font-family: 'Plus Jakarta Sans', 'Hind Siliguri', system-ui, -apple-system, sans-serif;
+    background-color: var(--surface-canvas);
+    color: #1F1214;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .font-mono-num {
+    font-family: 'JetBrains Mono', 'Plus Jakarta Sans', monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Custom scrollbar for clean desktop tables & pickers */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #D8C5C7;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #B89A9D;
+}
+
+/* Print Styles for A4 Cash Memo / Invoice */
+@media print {
+  @page {
+    size: A4;
+    margin: 10mm;
+  }
+
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  html,
+  body,
+  #root {
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    background: #FFFFFF !important;
+    color: #000000 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only-container {
+    position: static !important;
+    inset: auto !important;
+    display: block !important;
+    overflow: visible !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #FFFFFF !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+
+  .print-paper-wrap {
+    display: block !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  .print-invoice-sheet {
+    box-shadow: none !important;
+    border: 1px solid #E5E7EB !important;
+    border-radius: 8px !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    min-height: auto !important;
+    page-break-after: auto;
+  }
+
+  body.hn-print-active > *:not(#hn-print-root) {
+    display: none !important;
+  }
+
+  body.hn-print-active #hn-print-root {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #FFFFFF !important;
+    color: #1F1214 !important;
+  }
+}
+
+#hn-print-root {
+  display: none;
+}
+
+/* Dynamic Multi-Theme Color Overrides (driven by data-theme on <html>) */
+html[data-theme] .hn-hero-card {
+  background-image: linear-gradient(135deg, var(--hn-deep, #6B121B), var(--hn-mid, #8C0D18), var(--hn-light, #AD2B37)) !important;
+  color: var(--hn-on-primary, #FFFFFF) !important;
+}
+
+html[data-theme]:not([data-theme="red"]) .bg-\[\#8C0D18\] {
+  background-color: var(--hn-primary) !important;
+}
+html[data-theme]:not([data-theme="red"]) .hover\:bg-\[\#700912\]:hover,
+html[data-theme]:not([data-theme="red"]) .hover\:bg-\[\#730912\]:hover {
+  background-color: var(--hn-dark) !important;
+}
+html[data-theme]:not([data-theme="red"]) .bg-\[\#52050B\],
+html[data-theme]:not([data-theme="red"]) .bg-\[\#680710\],
+html[data-theme]:not([data-theme="red"]) .bg-\[\#6B151D\],
+html[data-theme]:not([data-theme="red"]) .hover\:bg-\[\#52050B\]:hover {
+  background-color: var(--hn-deep) !important;
+}
+html[data-theme]:not([data-theme="red"]) .bg-\[\#9F1522\],
+html[data-theme]:not([data-theme="red"]) .bg-\[\#A61724\] {
+  background-color: var(--hn-light) !important;
+}
+html[data-theme]:not([data-theme="red"]) .bg-\[\#FDF0F1\],
+html[data-theme]:not([data-theme="red"]) .bg-\[\#FDF8F8\],
+html[data-theme]:not([data-theme="red"]) .bg-\[\#FCE7E9\],
+html[data-theme]:not([data-theme="red"]) .bg-\[\#FDE8EA\],
+html[data-theme]:not([data-theme="red"]) .hover\:bg-\[\#FDF0F1\]:hover,
+html[data-theme]:not([data-theme="red"]) .hover\:bg-\[\#FAF0F1\]:hover,
+html[data-theme]:not([data-theme="red"]) .hover\:bg-\[\#FAF5F5\]:hover,
+html[data-theme]:not([data-theme="red"]) .hover\:bg-\[\#FCF7F7\]:hover,
+html[data-theme]:not([data-theme="red"]) .hover\:bg-\[\#FCF8F8\]:hover {
+  background-color: var(--hn-soft) !important;
+}
+html[data-theme]:not([data-theme="red"]) .hover\:bg-\[\#FBE4E6\]:hover,
+html[data-theme]:not([data-theme="red"]) .hover\:bg-\[\#FDE8EA\]:hover {
+  background-color: var(--hn-soft-hover) !important;
+}
+html[data-theme]:not([data-theme="red"]) .text-\[\#8C0D18\],
+html[data-theme]:not([data-theme="red"]) .text-\[\#8C0D18\]\/80,
+html[data-theme]:not([data-theme="red"]) .text-\[\#A61724\],
+html[data-theme]:not([data-theme="red"]) .text-\[\#6B151D\],
+html[data-theme]:not([data-theme="red"]) .hover\:text-\[\#8C0D18\]:hover {
+  color: var(--hn-icon-accent, var(--hn-primary)) !important;
+}
+html[data-theme]:not([data-theme="red"]) .border-\[\#8C0D18\],
+html[data-theme]:not([data-theme="red"]) .hover\:border-\[\#8C0D18\]:hover,
+html[data-theme]:not([data-theme="red"]) .focus\:border-\[\#8C0D18\]:focus {
+  border-color: var(--hn-icon-accent, var(--hn-primary)) !important;
+}
+html[data-theme]:not([data-theme="red"]) .border-\[\#EED3D5\],
+html[data-theme]:not([data-theme="red"]) .border-\[\#F0D3D6\],
+html[data-theme]:not([data-theme="red"]) .border-\[\#F3CFD3\],
+html[data-theme]:not([data-theme="red"]) .border-\[\#EFE3E4\] {
+  border-color: var(--hn-border) !important;
+}
+html[data-theme]:not([data-theme="red"]) .from-\[\#52050B\],
+html[data-theme]:not([data-theme="red"]) .from-\[\#52050B\].via-\[\#7A0A14\].to-\[\#99101C\] {
+  background-image: linear-gradient(135deg, var(--hn-deep), var(--hn-mid), var(--hn-light)) !important;
+}
+
+/* Crisp readable contrast for light themes like Original Yellow */
+html[data-theme-tone="light"] header.bg-\[\#8C0D18\],
+html[data-theme-tone="light"] .bg-\[\#8C0D18\].text-white,
+html[data-theme-tone="light"] .bg-\[\#8C0D18\].text-white .text-white,
+html[data-theme-tone="light"] .bg-\[\#8C0D18\].text-white svg,
+html[data-theme-tone="light"] .bg-\[\#52050B\].text-white,
+html[data-theme-tone="light"] .bg-\[\#52050B\].text-white .text-white,
+html[data-theme-tone="light"] .hn-hero-card,
+html[data-theme-tone="light"] .hn-hero-card .text-white,
+html[data-theme-tone="light"] .hn-hero-card .text-white\/90,
+html[data-theme-tone="light"] .hn-hero-card .text-white\/80,
+html[data-theme-tone="light"] .hn-hero-card .text-white\/75 {
+  color: #231A00 !important;
+}
+html[data-theme-tone="light"] header.bg-\[\#8C0D18\] .text-white,
+html[data-theme-tone="light"] header.bg-\[\#8C0D18\] .text-white\/80 {
+  color: #231A00 !important;
+}
+html[data-theme-tone="light"] header.bg-\[\#8C0D18\] button.bg-white\/15 {
+  background-color: rgba(35, 26, 0, 0.1) !important;
+  color: #231A00 !important;
+}
+html[data-theme-tone="light"] header.bg-\[\#8C0D18\] button.bg-\[\#680710\] {
+  background-color: rgba(35, 26, 0, 0.14) !important;
+  color: #231A00 !important;
+}
+html[data-theme-tone="light"] .hn-hero-card .bg-black\/15,
+html[data-theme-tone="light"] .hn-hero-card .bg-black\/20 {
+  background-color: rgba(255, 255, 255, 0.58) !important;
+  border-color: rgba(161, 98, 7, 0.22) !important;
+}
+html[data-theme-tone="light"] .hn-hero-card .hover\:bg-black\/25:hover {
+  background-color: rgba(255, 255, 255, 0.72) !important;
+}
+html[data-theme-tone="light"] .hn-hero-card select {
+  background-color: rgba(255, 255, 255, 0.65) !important;
+  border-color: rgba(161, 98, 7, 0.3) !important;
+  color: #231A00 !important;
+}
+html[data-theme-tone="light"] .hn-hero-card .text-\[\#4ADE80\] {
+  color: #047857 !important;
+}
+html[data-theme-tone="light"] .hn-hero-card .text-\[\#FCA5A5\] {
+  color: #B91C1C !important;
+}
+html[data-theme-tone="light"] .hn-hero-card .text-amber-200 {
+  color: #92400E !important;
+}
+html[data-theme-tone="light"] .hn-hero-card .bg-\[\#9F1522\] {
+  background-color: rgba(255, 255, 255, 0.65) !important;
+}
+html[data-theme-tone="light"] .hn-hero-card .bg-\[\#9F1522\] svg {
+  color: #92400E !important;
+}
+
+

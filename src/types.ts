@@ -16,6 +16,7 @@ export type NavTab =
   | 'customers'
   | 'due-list'
   | 'cash-account'
+  | 'notifications'
   | 'settings';
 
 export type ProductCategoryId =
@@ -51,6 +52,10 @@ export interface Product {
   ram?: string;
   rom?: string;
   colors: string[];
+  colorStocks?: Record<string, number>;
+  colorImeis?: Record<string, string[]>;
+  supplierName?: string;
+  supplierPhone?: string;
   imeiOrSerial?: string;
   purchasePrice: number;
   sellingPrice: number;
@@ -135,6 +140,7 @@ export interface StockPurchaseItem {
   brand?: string;
   model?: string;
   color?: string;
+  colorStocks?: Record<string, number>;
   ram?: string;
   rom?: string;
   imeiOrSerial?: string;
@@ -281,3 +287,25 @@ export interface CashTransaction {
   customerId?: string;
   createdAt: string;
 }
+
+export type AppNotificationType =
+  | 'sale'
+  | 'stock_invoice'
+  | 'stock_update'
+  | 'product_added'
+  | 'product_updated'
+  | 'expense';
+
+export interface AppNotification {
+  id: string;
+  type: AppNotificationType;
+  title: string;
+  message: string;
+  timestamp: string;
+  read: boolean;
+  source: 'mobile' | 'web';
+  invoiceId?: string;
+  productId?: string;
+  expenseId?: string;
+}
+

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { X, Download, Printer, Loader2 } from 'lucide-react';
-import { Language, ShopSettings, StockInvoice } from '../types';
+import { Language, Product, ShopSettings, StockInvoice } from '../types';
 import {
   formatCount,
   formatMoney,
@@ -10,9 +10,16 @@ import {
 } from '../data/translations';
 import { downloadStockInvoicePdf } from '../services/pdfInvoiceService';
 import { printStockInvoice } from '../services/printInvoiceService';
+import {
+  extractInvoiceItemDetails,
+  getColorSwatchClass,
+  getStockInvoiceCornerSkus,
+  getStockItemColorEntries,
+} from '../utils/productDisplay';
 
 interface StockInvoiceModalProps {
   invoice: StockInvoice | null;
+  products?: Product[];
   onClose: () => void;
   shopSettings: ShopSettings;
   lang: Language;
@@ -22,6 +29,7 @@ interface StockInvoiceModalProps {
 
 export const StockInvoiceModal: React.FC<StockInvoiceModalProps> = ({
   invoice,
+  products = [],
   onClose,
   shopSettings,
   lang,
@@ -33,13 +41,13 @@ export const StockInvoiceModal: React.FC<StockInvoiceModalProps> = ({
 
   const handlePrint = () => {
     if (!invoice) return;
-    printStockInvoice(invoice, shopSettings, lang, a4Mode);
+    printStockInvoice(invoice, shopSettings, lang, a4Mode, products);
   };
 
   useEffect(() => {
     if (!invoice || !autoPrint) return;
     const timer = window.setTimeout(() => {
-      printStockInvoice(invoice, shopSettings, lang, a4Mode);
+      printStockInvoice(invoice, shopSettings, lang, a4Mode, products);
       onAutoPrintHandled?.();
     }, 180);
     return () => window.clearTimeout(timer);
@@ -51,6 +59,7 @@ export const StockInvoiceModal: React.FC<StockInvoiceModalProps> = ({
   const displayLang: Language = lang;
   const isEn = displayLang === 'en';
   const totalQty = roundStockQty(invoice.items.reduce((s, it) => s + Number(it.qty || 0), 0));
+  const cornerSkus = getStockInvoiceCornerSkus(invoice, products);
 
   const statusLabel = {
     paid: isEn ? 'Paid' : 'পরিশোধিত',
@@ -62,7 +71,7 @@ export const StockInvoiceModal: React.FC<StockInvoiceModalProps> = ({
     if (downloadingPdf) return;
     setDownloadingPdf(true);
     try {
-      await downloadStockInvoicePdf(invoice, shopSettings, displayLang);
+      await downloadStockInvoicePdf(invoice, shopSettings, displayLang, products);
     } finally {
       setDownloadingPdf(false);
     }
@@ -73,16 +82,14 @@ export const StockInvoiceModal: React.FC<StockInvoiceModalProps> = ({
       {/* Top Bar */}
       <div className="no-print bg-[#52050B] text-white px-4 sm:px-6 py-3 flex items-center justify-between gap-3 sticky top-0 z-20">
         <div className="flex items-center gap-3 min-w-0">
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-2 rounded-full hover:bg-white/15 cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
           <div className="min-w-0">
             <div className="text-sm sm:text-base font-bold truncate">
-              {invoice.items[0]?.productName || invoice.invoiceNo}
+              {invoice.items[0]
+                ? extractInvoiceItemDetails(
+                    invoice.items[0],
+                    products.find((p) => p.id === invoice.items[0].productId) || null
+                  ).displayName
+                : invoice.invoiceNo}
               {invoice.items.length > 1
                 ? ` +${formatCount(invoice.items.length - 1, lang)}`
                 : ''}
@@ -126,6 +133,15 @@ export const StockInvoiceModal: React.FC<StockInvoiceModalProps> = ({
           >
             <Printer className="w-4 h-4" />
           </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-2 rounded-full bg-white/15 hover:bg-white/25 text-white cursor-pointer ml-1"
+            aria-label={lang === 'bn' ? 'বন্ধ করুন' : 'Close invoice'}
+            title={lang === 'bn' ? 'বন্ধ করুন' : 'Close'}
+          >
+            <X className="w-5 h-5" />
+          </button>
         </div>
       </div>
 
@@ -165,6 +181,11 @@ export const StockInvoiceModal: React.FC<StockInvoiceModalProps> = ({
                       {statusLabel}
                     </span>
                   </div>
+                  {cornerSkus.length > 0 && (
+                    <div className="text-[11px] font-mono-num font-bold text-[#4B393B] bg-[#FAF5F5] border border-[#E7D7D8] rounded-md px-2 py-0.5 inline-block max-w-[220px] break-all">
+                      SKU: {cornerSkus.join(', ')}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -218,22 +239,60 @@ export const StockInvoiceModal: React.FC<StockInvoiceModalProps> = ({
                           <td className="py-3 px-3 text-[#8C0D18] font-bold tabular-nums">
                             {isEn ? idx + 1 : toBnDigits(idx + 1)}
                           </td>
-                          <td className="py-3 px-3">
-                            <div className="font-bold text-[#1F1214]">{it.productName}</div>
+                          <td className="py-3 px-3 align-top">
                             {(() => {
-                              const specParts = [
-                                it.brand,
-                                it.model,
-                                it.color ? `${isEn ? 'Color' : 'কালার'}: ${it.color}` : '',
-                                it.ram || it.rom ? [it.ram, it.rom].filter(Boolean).join('/') : '',
+                              const linkedProduct =
+                                products.find((p) => p.id === it.productId) || null;
+                              const details = extractInvoiceItemDetails(it, linkedProduct);
+                              const ramRomParts = [
+                                details.ramLabel ? `${isEn ? 'RAM' : 'র‍্যাম'}: ${details.ramLabel}` : '',
+                                details.romLabel ? `${isEn ? 'ROM' : 'রোম'}: ${details.romLabel}` : '',
                                 it.imeiOrSerial ? `IMEI/SN: ${it.imeiOrSerial}` : '',
-                                it.sku ? `SKU: ${it.sku}` : '',
                               ].filter(Boolean);
-                              return specParts.length > 0 ? (
-                                <div className="text-xs text-[#6B5B5D] mt-0.5">
-                                  {specParts.join(' · ')}
+                              const colorEntries = getStockItemColorEntries(it, linkedProduct);
+                              const unitLbl = formatUnitLabel(it.unit, displayLang);
+                              return (
+                                <div className="space-y-1">
+                                  <div className="font-bold text-[#1F1214] leading-snug">
+                                    {details.displayName}
+                                  </div>
+                                  {ramRomParts.length > 0 && (
+                                    <div className="text-xs font-semibold text-[#5E4B4D]">
+                                      {ramRomParts.join(' · ')}
+                                    </div>
+                                  )}
+                                  {colorEntries.length > 0 && (
+                                    <div className="pt-0.5 space-y-0.5">
+                                      {colorEntries.map((entry, cIdx) => {
+                                        const numLabel = isEn
+                                          ? `${cIdx + 1}.`
+                                          : `${toBnDigits(cIdx + 1)}.`;
+                                        return (
+                                          <div
+                                            key={`${entry.color}-${cIdx}`}
+                                            className="flex items-center gap-1.5 text-xs font-semibold text-[#3B2A2C] tabular-nums"
+                                          >
+                                            <span className="text-[#8C0D18] font-bold w-4 shrink-0">
+                                              {numLabel}
+                                            </span>
+                                            <span
+                                              className={`w-2 h-2 rounded-full border border-black/15 shrink-0 ${getColorSwatchClass(
+                                                entry.color
+                                              )}`}
+                                            />
+                                            <span>
+                                              {entry.color}
+                                              {entry.qty !== undefined
+                                                ? ` - ${formatCount(entry.qty, displayLang)} ${unitLbl}`
+                                                : ''}
+                                            </span>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
                                 </div>
-                              ) : null;
+                              );
                             })()}
                           </td>
                           <td className="py-3 px-3 text-center font-semibold tabular-nums">

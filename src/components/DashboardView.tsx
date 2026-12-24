@@ -111,7 +111,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     const currentMonth = todayISO.slice(0, 7);
     const currentYear = todayISO.slice(0, 4);
 
+    const dateOnly = (primary?: string, fallback?: string): string => {
+      const raw = (primary || fallback || '').trim();
+      if (!raw) return '';
+      if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+      return toLocalISODate(raw);
+    };
+
     const isInPeriod = (dateStr: string) => {
+      if (!dateStr) return false;
       if (period === 'daily') return dateStr === selectedDate;
       if (period === 'monthly') return dateStr.startsWith(selectedDate.slice(0, 7));
       if (period === 'weekly') {
@@ -123,6 +131,33 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
     const isInMonth = (dateStr: string) => Boolean(dateStr && dateStr.startsWith(currentMonth));
     const isInYear = (dateStr: string) => Boolean(dateStr && dateStr.startsWith(currentYear));
+
+    // Product cost lookup for deriving profit/loss when mobile-app sales rows omitted `profit`
+    const productCostById = new Map<string, number>();
+    products.forEach((p) => {
+      if (p.id && (Number(p.purchasePrice) || 0) > 0) {
+        productCostById.set(String(p.id).toLowerCase(), Number(p.purchasePrice) || 0);
+      }
+    });
+
+    const getEffectiveProfit = (inv: SaleInvoice): number => {
+      const rawProfit = Number(inv.profit) || 0;
+      if (rawProfit !== 0) return rawProfit;
+      const itemsCost = (inv.items || []).reduce((sum, it) => {
+        const itemCost =
+          (Number(it.purchasePrice) || 0) > 0
+            ? Number(it.purchasePrice)
+            : it.productId
+            ? productCostById.get(String(it.productId).toLowerCase()) || 0
+            : 0;
+        return sum + itemCost * Math.max(0, Number(it.qty) || 0);
+      }, 0);
+      const totalCost = (Number(inv.totalCost) || 0) > 0 ? Number(inv.totalCost) : itemsCost;
+      if (totalCost > 0 && (Number(inv.grandTotal) || 0) > 0) {
+        return roundMoney((Number(inv.grandTotal) || 0) - totalCost);
+      }
+      return 0;
+    };
 
     // Track products already covered by `stock_invoices` items so we never double-count
     const coveredProductIds = new Set<string>();
@@ -161,7 +196,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     // Track non-manual sold quantity per product so un-invoiced products retain their real original purchase cost
     const soldQtyByProductId = new Map<string, Array<{ date: string; qty: number }>>();
     invoices.forEach((inv) => {
-      const sDate = inv.saleDate || '';
+      const sDate = dateOnly(inv.saleDate, inv.createdAt);
       (inv.items || []).forEach((it) => {
         if (it.isManual || !it.productId) return;
         const pid = String(it.productId).toLowerCase();
@@ -222,7 +257,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     // Helper: compute REAL live stock strictly from database `products` table
     const calcLiveStock = (matchDate: (d: string) => boolean) => {
       const matchedProds = products.filter(
-        (p) => matchDate(p.entryDate) && (Number(p.stockQty) || 0) > 0
+        (p) => matchDate(dateOnly(p.entryDate, p.createdAt)) && (Number(p.stockQty) || 0) > 0
       );
       const qty = roundStockQty(
         matchedProds.reduce((sum, p) => sum + Math.max(0, Number(p.stockQty) || 0), 0)
@@ -247,59 +282,168 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       };
     };
 
+    // Helper: compute cumulative stock added in the current year (NEVER decreases when sold)
+    const calcCumulativeYearStock = () => {
+      const productMapById = new Map<string, typeof products[number]>();
+      products.forEach((p) => {
+        if (p.id) productMapById.set(String(p.id).toLowerCase(), p);
+      });
+
+      const invoicedQtyByProd = new Map<string, number>();
+      const invoicedCostByProd = new Map<string, number>();
+      const invoicedSellByProd = new Map<string, number>();
+      let unlinkedYearQty = 0;
+      let unlinkedYearCost = 0;
+      let unlinkedYearSell = 0;
+      const yearItemIds = new Set<string>();
+
+      stockInvoices.forEach((si) => {
+        const rawDate = si.purchaseDate || si.createdAt || '';
+        if (!rawDate) return;
+        const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : toLocalISODate(rawDate);
+        if (!isInYear(dateKey)) return;
+
+        (si.items || []).forEach((it) => {
+          const qty = Math.max(0, Number(it.qty) || 0);
+          if (qty <= 0) return;
+          const unitBuy = Math.max(0, Number(it.unitPrice) || 0);
+          const pid = it.productId ? String(it.productId).toLowerCase() : '';
+          const matchedProd = pid ? productMapById.get(pid) : undefined;
+          const unitSell = matchedProd ? Math.max(0, Number(matchedProd.sellingPrice) || 0) : unitBuy;
+
+          if (matchedProd && pid) {
+            yearItemIds.add(pid);
+            invoicedQtyByProd.set(pid, roundStockQty((invoicedQtyByProd.get(pid) || 0) + qty));
+            invoicedCostByProd.set(
+              pid,
+              roundMoney((invoicedCostByProd.get(pid) || 0) + qty * (unitBuy || matchedProd.purchasePrice || 0))
+            );
+            invoicedSellByProd.set(
+              pid,
+              roundMoney((invoicedSellByProd.get(pid) || 0) + qty * unitSell)
+            );
+          } else {
+            const key = pid || `unlinked:${(it.productName || '').trim().toLowerCase()}:${si.id}`;
+            yearItemIds.add(key);
+            unlinkedYearQty = roundStockQty(unlinkedYearQty + qty);
+            unlinkedYearCost = roundMoney(unlinkedYearCost + qty * unitBuy);
+            unlinkedYearSell = roundMoney(unlinkedYearSell + qty * unitSell);
+          }
+        });
+      });
+
+      let qty = unlinkedYearQty;
+      let costValue = unlinkedYearCost;
+      let sellValue = unlinkedYearSell;
+
+      products.forEach((p) => {
+        const pid = String(p.id || '').toLowerCase();
+        const rawEntry = p.entryDate || p.createdAt || '';
+        const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(rawEntry) ? rawEntry : toLocalISODate(rawEntry);
+        const liveQty = Math.max(0, Number(p.stockQty) || 0);
+        const unitBuy = Math.max(0, Number(p.purchasePrice) || 0);
+        const unitSell = Math.max(0, Number(p.sellingPrice) || 0);
+
+        if (pid && invoicedQtyByProd.has(pid)) {
+          const invQty = invoicedQtyByProd.get(pid) || 0;
+          const extraQty = Math.max(0, roundStockQty(liveQty - invQty));
+          qty = roundStockQty(qty + invQty + extraQty);
+          costValue = roundMoney(costValue + (invoicedCostByProd.get(pid) || 0) + extraQty * unitBuy);
+          sellValue = roundMoney(sellValue + (invoicedSellByProd.get(pid) || 0) + extraQty * unitSell);
+          return;
+        }
+
+        if (!isInYear(dateKey)) return;
+
+        const soldAfterEntry = pid
+          ? (soldQtyByProductId.get(pid) || [])
+              .filter((s) => !s.date || s.date >= dateKey)
+              .reduce((sum, s) => sum + s.qty, 0)
+          : 0;
+        const reconstructedQty = roundStockQty(liveQty + soldAfterEntry);
+        const initial = typeof p.initialQty === 'number' && p.initialQty > 0 ? roundStockQty(p.initialQty) : 0;
+        const cumulativeQty = Math.max(initial, reconstructedQty, liveQty);
+        if (cumulativeQty <= 0) return;
+
+        if (pid) yearItemIds.add(pid);
+        qty = roundStockQty(qty + cumulativeQty);
+        costValue = roundMoney(costValue + cumulativeQty * unitBuy);
+        sellValue = roundMoney(sellValue + cumulativeQty * unitSell);
+      });
+
+      return {
+        itemCount: yearItemIds.size,
+        qty,
+        costValue,
+        sellValue,
+      };
+    };
+
     // --- Red Hero Card (respects selectedDate & period selector) ---
-    const periodInvoices = invoices.filter((inv) => isInPeriod(inv.saleDate));
-    const dailyInvoices = invoices.filter((inv) => inv.saleDate === selectedDate);
-    const periodSales = periodInvoices.reduce((sum, inv) => sum + inv.grandTotal, 0);
-    const periodCash = periodInvoices.reduce((sum, inv) => sum + inv.paidAmount, 0);
-    const periodDue = periodInvoices.reduce((sum, inv) => sum + Math.max(0, inv.dueAmount || 0), 0);
-    const periodProfit = periodInvoices.reduce(
-      (sum, inv) => sum + (inv.profit > 0 ? inv.profit : 0),
-      0
+    const periodInvoices = invoices.filter((inv) => isInPeriod(dateOnly(inv.saleDate, inv.createdAt)));
+    const dailyInvoices = invoices.filter((inv) => dateOnly(inv.saleDate, inv.createdAt) === selectedDate);
+    const periodSales = periodInvoices.reduce((sum, inv) => sum + (Number(inv.grandTotal) || 0), 0);
+    const periodCash = periodInvoices.reduce((sum, inv) => sum + (Number(inv.paidAmount) || 0), 0);
+    const periodDue = periodInvoices.reduce((sum, inv) => sum + Math.max(0, Number(inv.dueAmount) || 0), 0);
+    const periodProfit = roundMoney(
+      periodInvoices.reduce((sum, inv) => {
+        const pf = getEffectiveProfit(inv);
+        return sum + (pf > 0 ? pf : 0);
+      }, 0)
     );
-    const periodLoss = periodInvoices.reduce(
-      (sum, inv) => sum + (inv.profit < 0 ? Math.abs(inv.profit) : 0),
-      0
+    const periodLoss = roundMoney(
+      periodInvoices.reduce((sum, inv) => {
+        const pf = getEffectiveProfit(inv);
+        return sum + (pf < 0 ? Math.abs(pf) : 0);
+      }, 0)
     );
     const periodPurchases = calcPurchases(isInPeriod);
 
     // --- Fixed Current Month & Current Year Stats (NOT affected by selectedDate) ---
-    const thisMonthInvoices = invoices.filter((inv) => isInMonth(inv.saleDate));
-    const thisYearInvoices = invoices.filter((inv) => isInYear(inv.saleDate));
+    const thisMonthInvoices = invoices.filter((inv) => isInMonth(dateOnly(inv.saleDate, inv.createdAt)));
+    const thisYearInvoices = invoices.filter((inv) => isInYear(dateOnly(inv.saleDate, inv.createdAt)));
 
-    const thisMonthSales = thisMonthInvoices.reduce((sum, inv) => sum + inv.grandTotal, 0);
-    const thisYearSales = thisYearInvoices.reduce((sum, inv) => sum + inv.grandTotal, 0);
+    const thisMonthSales = thisMonthInvoices.reduce((sum, inv) => sum + (Number(inv.grandTotal) || 0), 0);
+    const thisYearSales = thisYearInvoices.reduce((sum, inv) => sum + (Number(inv.grandTotal) || 0), 0);
 
-    const thisMonthProfit = thisMonthInvoices.reduce(
-      (sum, inv) => sum + (inv.profit > 0 ? inv.profit : 0),
-      0
+    const thisMonthProfit = roundMoney(
+      thisMonthInvoices.reduce((sum, inv) => {
+        const pf = getEffectiveProfit(inv);
+        return sum + (pf > 0 ? pf : 0);
+      }, 0)
     );
-    const thisYearProfit = thisYearInvoices.reduce(
-      (sum, inv) => sum + (inv.profit > 0 ? inv.profit : 0),
-      0
+    const thisYearProfit = roundMoney(
+      thisYearInvoices.reduce((sum, inv) => {
+        const pf = getEffectiveProfit(inv);
+        return sum + (pf > 0 ? pf : 0);
+      }, 0)
     );
 
-    const thisMonthLoss = thisMonthInvoices.reduce(
-      (sum, inv) => sum + (inv.profit < 0 ? Math.abs(inv.profit) : 0),
-      0
+    const thisMonthLoss = roundMoney(
+      thisMonthInvoices.reduce((sum, inv) => {
+        const pf = getEffectiveProfit(inv);
+        return sum + (pf < 0 ? Math.abs(pf) : 0);
+      }, 0)
     );
-    const thisYearLoss = thisYearInvoices.reduce(
-      (sum, inv) => sum + (inv.profit < 0 ? Math.abs(inv.profit) : 0),
-      0
+    const thisYearLoss = roundMoney(
+      thisYearInvoices.reduce((sum, inv) => {
+        const pf = getEffectiveProfit(inv);
+        return sum + (pf < 0 ? Math.abs(pf) : 0);
+      }, 0)
     );
 
     const thisMonthPurchases = calcPurchases(isInMonth);
     const thisYearPurchases = calcPurchases(isInYear);
 
     const monthStockStats = calcLiveStock(isInMonth);
-    const yearStockStats = calcLiveStock(isInYear);
+    const yearStockStats = calcCumulativeYearStock();
 
     // Expenses: todayExpenses follows selectedDate; thisMonthExpenses stays on currentMonth
-    const todayExpenseRows = expenses.filter((e) => e.expenseDate === selectedDate);
-    const todayExpenses = todayExpenseRows.reduce((sum, e) => sum + (e.amount || 0), 0);
+    const todayExpenseRows = expenses.filter((e) => dateOnly(e.expenseDate, e.createdAt) === selectedDate);
+    const todayExpenses = todayExpenseRows.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
     const thisMonthExpenses = expenses
-      .filter((e) => isInMonth(e.expenseDate))
-      .reduce((sum, e) => sum + (e.amount || 0), 0);
+      .filter((e) => isInMonth(dateOnly(e.expenseDate, e.createdAt)))
+      .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
 
     // Dues
     const dailyDue = dailyInvoices.reduce((sum, inv) => sum + Math.max(0, inv.dueAmount || 0), 0);
@@ -451,27 +595,36 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   }, [invoices, products, stockInvoices, customers, expenses, period, selectedDate, isOwner, lang]);
 
   const cashSummary = useMemo(() => {
-    const upToDate = (d?: string) => Boolean(d && d <= selectedDate);
+    const normalize = (primary?: string, fallback?: string) => {
+      const raw = (primary || fallback || '').trim();
+      if (!raw) return '';
+      if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+      return toLocalISODate(raw);
+    };
+    const upToDate = (primary?: string, fallback?: string) => {
+      const d = normalize(primary, fallback);
+      return Boolean(d && d <= selectedDate);
+    };
     const salesTotal = roundMoney(
-      invoices.filter((i) => upToDate(i.saleDate)).reduce((s, i) => s + (i.grandTotal || 0), 0)
+      invoices.filter((i) => upToDate(i.saleDate, i.createdAt)).reduce((s, i) => s + (Number(i.grandTotal) || 0), 0)
     );
     const expTotal = roundMoney(
-      expenses.filter((e) => upToDate(e.expenseDate)).reduce((s, e) => s + (e.amount || 0), 0)
+      expenses.filter((e) => upToDate(e.expenseDate, e.createdAt)).reduce((s, e) => s + (Number(e.amount) || 0), 0)
     );
     const cashIn = roundMoney(
       cashTransactions
-        .filter((tx) => tx.type === 'cash_in' && upToDate(tx.date))
-        .reduce((s, tx) => s + (tx.amount || 0), 0)
+        .filter((tx) => tx.type === 'cash_in' && upToDate(tx.date, tx.createdAt))
+        .reduce((s, tx) => s + (Number(tx.amount) || 0), 0)
     );
     const dueCollected = roundMoney(
       cashTransactions
-        .filter((tx) => tx.type === 'due_collected' && upToDate(tx.date))
-        .reduce((s, tx) => s + (tx.amount || 0), 0)
+        .filter((tx) => tx.type === 'due_collected' && upToDate(tx.date, tx.createdAt))
+        .reduce((s, tx) => s + (Number(tx.amount) || 0), 0)
     );
     const depositOut = roundMoney(
       cashTransactions
-        .filter((tx) => tx.type === 'deposit' && upToDate(tx.date))
-        .reduce((s, tx) => s + (tx.amount || 0), 0)
+        .filter((tx) => tx.type === 'deposit' && upToDate(tx.date, tx.createdAt))
+        .reduce((s, tx) => s + (Number(tx.amount) || 0), 0)
     );
     const currentCash = roundMoney(cashIn + salesTotal + dueCollected - expTotal - depositOut);
     return { currentCash, salesTotal };

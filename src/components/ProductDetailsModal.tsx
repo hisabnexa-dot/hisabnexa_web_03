@@ -16,6 +16,7 @@ import {
   TrendingUp,
   Smartphone,
   Hash,
+  User,
 } from 'lucide-react';
 import { ActiveSession, Language, Product } from '../types';
 import { COLOR_OPTIONS, PRODUCT_CATEGORIES } from '../data/electronicsCatalog';
@@ -29,6 +30,13 @@ import {
   roundStockQty,
 } from '../data/translations';
 import { ProductDeviceAvatar } from './ProductDeviceIcon';
+import {
+  getColorImeis,
+  getColorStockQty,
+  getColorSwatchClass,
+  getMergedProductColors,
+  parseProductDisplay,
+} from '../utils/productDisplay';
 
 interface ProductDetailsModalProps {
   lang: Language;
@@ -39,18 +47,6 @@ interface ProductDetailsModalProps {
   onAddToCart?: (product: Product) => void;
   onEditProduct?: (product: Product) => void;
 }
-
-const getColorHex = (colorName: string): string | null => {
-  const normalized = colorName.trim().toLowerCase();
-  const match = COLOR_OPTIONS.find(
-    (c) =>
-      c.id.toLowerCase() === normalized ||
-      c.en.toLowerCase() === normalized ||
-      c.bn === colorName.trim() ||
-      c.label.toLowerCase() === normalized
-  );
-  return match?.hex || null;
-};
 
 const getColorDisplay = (colorName: string, lang: Language): string => {
   const normalized = colorName.trim().toLowerCase();
@@ -121,6 +117,8 @@ export const ProductDetailsModal: React.FC<ProductDetailsModalProps> = ({
   }
 
   const notSetLabel = lang === 'bn' ? 'দেওয়া হয়নি' : 'Not specified';
+  const parsed = parseProductDisplay(product);
+  const mergedColors = getMergedProductColors(product);
 
   return (
     <div
@@ -150,7 +148,7 @@ export const ProductDetailsModal: React.FC<ProductDetailsModalProps> = ({
                 id="product-details-title"
                 className="text-lg sm:text-xl font-extrabold text-[#1F1214] leading-snug break-words"
               >
-                {product.name}
+                {parsed.displayName}
               </h3>
               <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-[#6B5356]">
                 {product.brand && <span>{product.brand}</span>}
@@ -283,8 +281,8 @@ export const ProductDetailsModal: React.FC<ProductDetailsModalProps> = ({
             </div>
           )}
 
-          {/* Hardware Specs: RAM, ROM, Color */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          {/* Hardware Specs: RAM, ROM */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="rounded-2xl bg-[#FCF9F9] border border-[#EFE3E4] p-3.5 flex items-center gap-3">
               <div className="w-9 h-9 rounded-xl bg-white border border-[#EFE3E4] text-[#8C0D18] flex items-center justify-center shrink-0">
                 <Cpu className="w-4.5 h-4.5" />
@@ -294,7 +292,7 @@ export const ProductDetailsModal: React.FC<ProductDetailsModalProps> = ({
                   {lang === 'bn' ? 'র‍্যাম (RAM)' : 'RAM'}
                 </div>
                 <div className="text-sm font-extrabold text-[#1F1214] truncate">
-                  {product.ram || notSetLabel}
+                  {parsed.ramLabel || notSetLabel}
                 </div>
               </div>
             </div>
@@ -308,43 +306,89 @@ export const ProductDetailsModal: React.FC<ProductDetailsModalProps> = ({
                   {lang === 'bn' ? 'রম / স্টোরেজ (ROM)' : 'ROM / Storage'}
                 </div>
                 <div className="text-sm font-extrabold text-[#1F1214] truncate">
-                  {product.rom || notSetLabel}
+                  {parsed.romLabel || notSetLabel}
                 </div>
               </div>
             </div>
+          </div>
 
-            <div className="rounded-2xl bg-[#FCF9F9] border border-[#EFE3E4] p-3.5 flex items-start gap-3">
-              <div className="w-9 h-9 rounded-xl bg-white border border-[#EFE3E4] text-[#8C0D18] flex items-center justify-center shrink-0">
-                <Palette className="w-4.5 h-4.5" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-[11px] font-semibold text-[#7D6669] mb-1">
-                  {lang === 'bn' ? 'কালার (Color)' : 'Color'}
+          {/* Colors & Per-Color Stock */}
+          <div className="rounded-2xl bg-[#FCF9F9] border border-[#EFE3E4] p-3.5 flex items-start gap-3">
+            <div className="w-9 h-9 rounded-xl bg-white border border-[#EFE3E4] text-[#8C0D18] flex items-center justify-center shrink-0">
+              <Palette className="w-4.5 h-4.5" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <div className="text-xs font-bold text-[#4B393B]">
+                  {lang === 'bn' ? 'কালার ও স্টক' : 'Colors & Stock'}
                 </div>
-                {product.colors && product.colors.length > 0 ? (
-                  <div className="flex flex-wrap gap-1.5">
-                    {product.colors.map((c) => {
-                      const hex = getColorHex(c);
-                      return (
-                        <span
-                          key={c}
-                          className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-white border border-[#E7D7D8] text-xs font-bold text-[#1F1214]"
-                        >
-                          {hex && (
-                            <span
-                              className="w-2.5 h-2.5 rounded-full border border-black/15 shrink-0"
-                              style={{ backgroundColor: hex }}
-                            />
-                          )}
-                          <span>{getColorDisplay(c, lang)}</span>
-                        </span>
-                      );
-                    })}
+                {mergedColors.length > 0 && (
+                  <div className="text-[11px] font-semibold text-[#7D6669] tabular-nums">
+                    {lang === 'bn'
+                      ? `মোট ${formatCount(mergedColors.length, lang)}টি কালার · ${formatQtyWithUnit(stockQty, product.unit, lang)}`
+                      : `${formatCount(mergedColors.length, lang)} colors · ${formatQtyWithUnit(stockQty, product.unit, lang)}`}
                   </div>
-                ) : (
-                  <div className="text-sm font-bold text-[#7D6669]">{notSetLabel}</div>
                 )}
               </div>
+              {mergedColors.length > 0 ? (
+                <div className="flex flex-wrap gap-2">
+                  {mergedColors.map((c) => {
+                    const swatchCls = getColorSwatchClass(c);
+                    const explicitQty = getColorStockQty(product, c);
+                    const colorQty =
+                      explicitQty !== undefined
+                        ? explicitQty
+                        : mergedColors.length === 1
+                        ? stockQty
+                        : undefined;
+                    const colorImeis = getColorImeis(product, c);
+                    return (
+                      <div
+                        key={c}
+                        className="rounded-xl bg-white border border-[#E7D7D8] text-xs font-bold text-[#1F1214] px-2.5 py-1.5 space-y-1"
+                      >
+                        <div className="inline-flex items-center gap-2">
+                          <span
+                            className={`w-3 h-3 rounded-full border border-black/15 shrink-0 ${swatchCls}`}
+                          />
+                          <span>{getColorDisplay(c, lang)}</span>
+                          {colorQty !== undefined ? (
+                            <span
+                              className={`inline-flex items-center justify-center min-w-[26px] px-2 py-0.5 rounded-full text-[11px] font-extrabold tabular-nums ${
+                                colorQty <= 0
+                                  ? 'bg-red-100 text-red-700'
+                                  : 'bg-[#8C0D18] text-white'
+                              }`}
+                            >
+                              {lang === 'bn'
+                                ? `স্টক: ${formatCount(colorQty, lang)} ${unitLabel}`
+                                : `${formatCount(colorQty, lang)} ${unitLabel}`}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#FAF5F5] text-[#7D6669]">
+                              {lang === 'bn' ? 'সেট করা হয়নি' : 'Not set'}
+                            </span>
+                          )}
+                        </div>
+                        {colorImeis.length > 0 && (
+                          <div className="pt-1 border-t border-[#F3E9EA] flex flex-wrap gap-1">
+                            {colorImeis.map((imei, iIdx) => (
+                              <span
+                                key={`${imei}-${iIdx}`}
+                                className="px-1.5 py-0.5 rounded bg-[#FCF8F8] border border-[#EFE3E4] font-mono-num text-[10px] font-semibold text-[#4B393B]"
+                              >
+                                {imei}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="text-sm font-bold text-[#7D6669]">{notSetLabel}</div>
+              )}
             </div>
           </div>
 
@@ -397,6 +441,18 @@ export const ProductDetailsModal: React.FC<ProductDetailsModalProps> = ({
                 </span>
                 <span className="font-mono-num font-bold text-[#1F1214] text-right break-all">
                   {product.imeiOrSerial}
+                </span>
+              </div>
+            )}
+
+            {(product.supplierName || product.supplierPhone) && (
+              <div className="px-4 py-2.5 flex items-center justify-between gap-3">
+                <span className="inline-flex items-center gap-2 text-xs font-semibold text-[#7D6669]">
+                  <User className="w-3.5 h-3.5 text-[#8C0D18]" />
+                  {lang === 'bn' ? 'সাপ্লায়ার' : 'Supplier'}
+                </span>
+                <span className="font-bold text-[#1F1214] text-right">
+                  {[product.supplierName, product.supplierPhone].filter(Boolean).join(' · ')}
                 </span>
               </div>
             )}

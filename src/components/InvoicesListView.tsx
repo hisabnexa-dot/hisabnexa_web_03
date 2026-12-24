@@ -7,6 +7,7 @@ import {
   Printer,
   ChevronLeft,
   ChevronRight,
+  Pencil,
 } from 'lucide-react';
 import { ActiveSession, Language, NavTab, SaleInvoice, ShopSettings, StockInvoice } from '../types';
 import { formatCount, formatMoney, getInvoiceProductSummary, TEXT } from '../data/translations';
@@ -21,6 +22,7 @@ interface InvoicesListViewProps {
   shopSettings: ShopSettings;
   onNavigate: (tab: NavTab) => void;
   onOpenInvoice: (invoice: SaleInvoice, autoPrint?: boolean) => void;
+  onEditInvoice?: (invoice: SaleInvoice) => void;
   onDeleteInvoice: (id: string) => void;
 }
 
@@ -34,6 +36,7 @@ export const InvoicesListView: React.FC<InvoicesListViewProps> = ({
   shopSettings,
   onNavigate,
   onOpenInvoice,
+  onEditInvoice,
   onDeleteInvoice,
 }) => {
   const t = TEXT[lang];
@@ -279,6 +282,17 @@ export const InvoicesListView: React.FC<InvoicesListViewProps> = ({
                           <FileText className="w-3.5 h-3.5" />
                           <span>{lang === 'bn' ? 'দেখুন' : 'View'}</span>
                         </button>
+                        {onEditInvoice && (
+                          <button
+                            type="button"
+                            onClick={() => onEditInvoice(inv)}
+                            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-200 text-xs font-bold cursor-pointer"
+                            title={lang === 'bn' ? 'এডিট করুন' : 'Edit'}
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            <span>{lang === 'bn' ? 'এডিট' : 'Edit'}</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => downloadSaleInvoicePdf(inv, shopSettings, lang)}

@@ -26,6 +26,7 @@ import {
   getTodayISO,
   roundMoney,
   shiftISODate,
+  toLocalISODate,
 } from '../data/translations';
 import { generateUuid } from '../services/supabaseService';
 import { CalendarDatePicker } from './CalendarDatePicker';
@@ -155,30 +156,36 @@ export const CashAccountView: React.FC<CashAccountViewProps> = ({
 
   // All-time opening cash up to day before selectedDate so Today's Cash is 100% transparent
   const summary = useMemo(() => {
+    const dKey = (primary?: string, fallback?: string) => {
+      const raw = (primary || fallback || '').trim();
+      if (!raw) return '';
+      if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+      return toLocalISODate(raw);
+    };
     const calcRange = (fn: (d: string) => boolean) => {
       const salesTotal = roundMoney(
-        invoices.filter((i) => fn(i.saleDate)).reduce((s, i) => s + (i.grandTotal || 0), 0)
+        invoices.filter((i) => fn(dKey(i.saleDate, i.createdAt))).reduce((s, i) => s + (Number(i.grandTotal) || 0), 0)
       );
       const salesPaid = roundMoney(
-        invoices.filter((i) => fn(i.saleDate)).reduce((s, i) => s + (i.paidAmount || 0), 0)
+        invoices.filter((i) => fn(dKey(i.saleDate, i.createdAt))).reduce((s, i) => s + (Number(i.paidAmount) || 0), 0)
       );
       const expTotal = roundMoney(
-        expenses.filter((e) => fn(e.expenseDate)).reduce((s, e) => s + (e.amount || 0), 0)
+        expenses.filter((e) => fn(dKey(e.expenseDate, e.createdAt))).reduce((s, e) => s + (Number(e.amount) || 0), 0)
       );
       const cashIn = roundMoney(
         cashTransactions
-          .filter((t) => t.type === 'cash_in' && fn(t.date))
-          .reduce((s, t) => s + (t.amount || 0), 0)
+          .filter((t) => t.type === 'cash_in' && fn(dKey(t.date, t.createdAt)))
+          .reduce((s, t) => s + (Number(t.amount) || 0), 0)
       );
       const dueCollected = roundMoney(
         cashTransactions
-          .filter((t) => t.type === 'due_collected' && fn(t.date))
-          .reduce((s, t) => s + (t.amount || 0), 0)
+          .filter((t) => t.type === 'due_collected' && fn(dKey(t.date, t.createdAt)))
+          .reduce((s, t) => s + (Number(t.amount) || 0), 0)
       );
       const depositOut = roundMoney(
         cashTransactions
-          .filter((t) => t.type === 'deposit' && fn(t.date))
-          .reduce((s, t) => s + (t.amount || 0), 0)
+          .filter((t) => t.type === 'deposit' && fn(dKey(t.date, t.createdAt)))
+          .reduce((s, t) => s + (Number(t.amount) || 0), 0)
       );
       const net = roundMoney(cashIn + salesTotal + dueCollected - expTotal - depositOut);
       return { salesTotal, salesPaid, expTotal, cashIn, dueCollected, depositOut, net };

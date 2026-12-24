@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { X, Download, Printer, Share2, MessageCircle, Check, Loader2 } from 'lucide-react';
-import { Language, SaleInvoice, ShopSettings } from '../types';
+import { X, Download, Printer, Share2, MessageCircle, Check, Loader2, Eye, EyeOff } from 'lucide-react';
+import { Language, Product, SaleInvoice, ShopSettings } from '../types';
 import {
   formatCount,
   formatMoney,
@@ -11,9 +11,11 @@ import {
 } from '../data/translations';
 import { downloadSaleInvoicePdf } from '../services/pdfInvoiceService';
 import { printSaleInvoice } from '../services/printInvoiceService';
+import { extractInvoiceItemDetails } from '../utils/productDisplay';
 
 interface InvoiceModalProps {
   invoice: SaleInvoice | null;
+  products?: Product[];
   onClose: () => void;
   shopSettings: ShopSettings;
   lang: Language;
@@ -24,6 +26,7 @@ interface InvoiceModalProps {
 
 export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   invoice,
+  products = [],
   onClose,
   shopSettings,
   lang,
@@ -32,18 +35,19 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   onAutoPrintHandled,
 }) => {
   const [a4Mode, setA4Mode] = useState(false);
+  const [showCostProfit, setShowCostProfit] = useState(false);
   const [copied, setCopied] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
 
   const handlePrint = () => {
     if (!invoice) return;
-    printSaleInvoice(invoice, shopSettings, lang, a4Mode);
+    printSaleInvoice(invoice, shopSettings, lang, a4Mode, products);
   };
 
   useEffect(() => {
     if (!invoice || !autoPrint) return;
     const timer = window.setTimeout(() => {
-      printSaleInvoice(invoice, shopSettings, lang, a4Mode);
+      printSaleInvoice(invoice, shopSettings, lang, a4Mode, products);
       onAutoPrintHandled?.();
     }, 180);
     return () => window.clearTimeout(timer);
@@ -60,11 +64,24 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
     if (downloadingPdf) return;
     setDownloadingPdf(true);
     try {
-      await downloadSaleInvoicePdf(invoice, shopSettings, displayLang);
+      await downloadSaleInvoicePdf(invoice, shopSettings, displayLang, products);
     } finally {
       setDownloadingPdf(false);
     }
   };
+
+  const findLinkedProduct = (productId?: string | null) =>
+    productId ? products.find((p) => p.id === productId) || null : null;
+
+  const formatSpecSubtext = (details: ReturnType<typeof extractInvoiceItemDetails>, isEn: boolean) =>
+    [
+      details.ramLabel ? `${isEn ? 'RAM' : 'র‍্যাম'}: ${details.ramLabel}` : '',
+      details.romLabel ? `${isEn ? 'ROM' : 'রোম'}: ${details.romLabel}` : '',
+      details.colorLabel ? `${isEn ? 'Color' : 'কালার'}: ${details.colorLabel}` : '',
+      ...details.extraMeta,
+    ]
+      .filter(Boolean)
+      .join(' · ');
 
   const whatsappText = encodeURIComponent(
     `*${shopSettings.shopName}*\n` +
@@ -74,10 +91,11 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
       `Customer: ${invoice.customerName} (${invoice.customerPhone || '-'})\n` +
       `Items:\n` +
       invoice.items
-        .map(
-          (it, i) =>
-            `${i + 1}. ${it.name} x${it.qty} ${formatUnitLabel(it.unit, 'en')} = ৳${it.totalPrice.toLocaleString()}`
-        )
+        .map((it, i) => {
+          const d = extractInvoiceItemDetails(it, findLinkedProduct(it.productId));
+          const spec = formatSpecSubtext(d, true);
+          return `${i + 1}. ${d.displayName}${spec ? ` (${spec})` : ''} x${it.qty} ${formatUnitLabel(it.unit, 'en')} = ৳${it.totalPrice.toLocaleString()}`;
+        })
         .join('\n') +
       `\nGrand Total: ৳${invoice.grandTotal.toLocaleString()}\n` +
       `Paid: ৳${invoice.paidAmount.toLocaleString()} | Due: ৳${invoice.dueAmount.toLocaleString()}`
@@ -98,14 +116,6 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
       {/* Top App Bar (Hidden on Print) */}
       <div className="no-print bg-[#52050B] text-white px-4 sm:px-6 py-3 flex items-center justify-between gap-3 sticky top-0 z-20">
         <div className="flex items-center gap-3 min-w-0">
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-2 rounded-full hover:bg-white/15 cursor-pointer"
-            aria-label="Close invoice"
-          >
-            <X className="w-5 h-5" />
-          </button>
           <div className="min-w-0">
             {(() => {
               const summary = getInvoiceProductSummary(invoice, lang);
@@ -159,6 +169,15 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
             title={lang === 'bn' ? 'প্রিন্ট' : 'Print'}
           >
             <Printer className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-2 rounded-full bg-white/15 hover:bg-white/25 text-white cursor-pointer ml-1"
+            aria-label={lang === 'bn' ? 'বন্ধ করুন' : 'Close invoice'}
+            title={lang === 'bn' ? 'বন্ধ করুন' : 'Close'}
+          >
+            <X className="w-5 h-5" />
           </button>
         </div>
       </div>
@@ -247,23 +266,47 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#EFE3E4]">
-                    {invoice.items.map((it, idx) => (
-                      <tr key={it.id}>
-                        <td className="py-3 px-3 text-[#8C0D18] font-bold tabular-nums">
-                          {isEnA4 ? idx + 1 : toBnDigits(idx + 1)}
-                        </td>
-                        <td className="py-3 px-3 font-bold text-[#1F1214]">{it.name}</td>
-                        <td className="py-3 px-3 text-center font-semibold text-[#1F1214] tabular-nums">
-                          {formatCount(it.qty, displayLang)} {formatUnitLabel(it.unit, displayLang)}
-                        </td>
-                        <td className="py-3 px-3 text-right text-[#4B393B] tabular-nums">
-                          {formatMoney(it.unitPrice, displayLang)}
-                        </td>
-                        <td className="py-3 px-3 text-right font-extrabold text-[#1F1214] tabular-nums">
-                          {formatMoney(it.totalPrice, displayLang)}
-                        </td>
-                      </tr>
-                    ))}
+                    {invoice.items.map((it, idx) => {
+                      const details = extractInvoiceItemDetails(it, findLinkedProduct(it.productId));
+                      const ramRomLine = [
+                        details.ramLabel ? `${isEnA4 ? 'RAM' : 'র‍্যাম'}: ${details.ramLabel}` : '',
+                        details.romLabel ? `${isEnA4 ? 'ROM' : 'রোম'}: ${details.romLabel}` : '',
+                        ...details.extraMeta,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ');
+                      return (
+                        <tr key={it.id} className="align-top">
+                          <td className="py-3 px-3 text-[#8C0D18] font-bold tabular-nums">
+                            {isEnA4 ? idx + 1 : toBnDigits(idx + 1)}
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="font-bold text-[#1F1214] leading-snug">
+                              {details.displayName}
+                            </div>
+                            {ramRomLine && (
+                              <div className="text-[11px] font-semibold text-[#5E4B4D] mt-0.5 leading-snug">
+                                {ramRomLine}
+                              </div>
+                            )}
+                            {details.colorLabel && (
+                              <div className="text-[11px] font-semibold text-[#8C0D18] mt-0.5 leading-snug">
+                                {isEnA4 ? 'Color' : 'কালার'}: {details.colorLabel}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 text-center font-semibold text-[#1F1214] tabular-nums">
+                            {formatCount(it.qty, displayLang)} {formatUnitLabel(it.unit, displayLang)}
+                          </td>
+                          <td className="py-3 px-3 text-right text-[#4B393B] tabular-nums">
+                            {formatMoney(it.unitPrice, displayLang)}
+                          </td>
+                          <td className="py-3 px-3 text-right font-extrabold text-[#1F1214] tabular-nums">
+                            {formatMoney(it.totalPrice, displayLang)}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -362,15 +405,35 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                     ? 'কেনা, বিক্রি ও লাভ/লসের হিসাব (প্রিন্টে দেখাবে না)'
                     : 'Cost, Sell & Profit Summary (Screen only)'}
                 </span>
-                <span
-                  className={`text-xs font-extrabold px-2.5 py-0.5 rounded-full tabular-nums ${
-                    isLoss ? 'bg-red-50 text-red-700' : 'bg-emerald-50 text-emerald-700'
-                  }`}
-                >
-                  {isLoss
-                    ? `${lang === 'bn' ? 'লস' : 'Loss'}: ${formatMoney(Math.abs(netProfit), lang)}`
-                    : `${lang === 'bn' ? 'লাভ' : 'Profit'}: ${formatMoney(netProfit, lang)}`}
-                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowCostProfit((v) => !v)}
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                      showCostProfit
+                        ? 'bg-[#8C0D18] text-white border-[#8C0D18]'
+                        : 'bg-white text-[#5E4B4D] border-[#E5D6D7] hover:bg-[#FDF0F1]'
+                    }`}
+                    aria-label={showCostProfit ? 'Hide cost and profit' : 'Show cost and profit'}
+                  >
+                    {showCostProfit ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                  <span
+                    className={`text-xs font-extrabold px-2.5 py-0.5 rounded-full tabular-nums ${
+                      !showCostProfit
+                        ? 'bg-[#F5EFEF] text-[#7D6669] tracking-widest'
+                        : isLoss
+                        ? 'bg-red-50 text-red-700'
+                        : 'bg-emerald-50 text-emerald-700'
+                    }`}
+                  >
+                    {!showCostProfit
+                      ? '••••••'
+                      : isLoss
+                      ? `${lang === 'bn' ? 'লস' : 'Loss'}: ${formatMoney(Math.abs(netProfit), lang)}`
+                      : `${lang === 'bn' ? 'লাভ' : 'Profit'}: ${formatMoney(netProfit, lang)}`}
+                  </span>
+                </div>
               </div>
 
               <div className="grid grid-cols-3 gap-2 text-center">
@@ -386,13 +449,21 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                   <div className="text-[11px] text-[#7D6669]">
                     {lang === 'bn' ? 'কেনা প্রাইস' : 'Buy Cost'}
                   </div>
-                  <div className="text-sm font-extrabold text-[#1F1214] tabular-nums">
-                    {formatMoney(totalBuy, lang)}
+                  <div
+                    className={`text-sm font-extrabold tabular-nums ${
+                      showCostProfit ? 'text-[#1F1214]' : 'text-[#8C7577] tracking-widest'
+                    }`}
+                  >
+                    {showCostProfit ? formatMoney(totalBuy, lang) : '••••••'}
                   </div>
                 </div>
                 <div
                   className={`rounded-xl border p-2.5 ${
-                    isLoss ? 'bg-red-50 border-red-200' : 'bg-emerald-50 border-emerald-200'
+                    !showCostProfit
+                      ? 'bg-[#FCF9F9] border-[#EFE3E4]'
+                      : isLoss
+                      ? 'bg-red-50 border-red-200'
+                      : 'bg-emerald-50 border-emerald-200'
                   }`}
                 >
                   <div className="text-[11px] text-[#4B393B]">
@@ -406,10 +477,14 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                   </div>
                   <div
                     className={`text-sm font-extrabold tabular-nums ${
-                      isLoss ? 'text-red-700' : 'text-emerald-700'
+                      !showCostProfit
+                        ? 'text-[#8C7577] tracking-widest'
+                        : isLoss
+                        ? 'text-red-700'
+                        : 'text-emerald-700'
                     }`}
                   >
-                    {formatMoney(Math.abs(netProfit), lang)}
+                    {showCostProfit ? formatMoney(Math.abs(netProfit), lang) : '••••••'}
                   </div>
                 </div>
               </div>
@@ -426,12 +501,27 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                     const lineLoss = lineDiff < 0;
                     return (
                       <div key={it.id || i} className="py-1.5 flex items-center justify-between gap-2">
-                        <span className="font-semibold text-[#1F1214] truncate">{it.name}</span>
+                        <span className="font-semibold text-[#1F1214] truncate">
+                          {extractInvoiceItemDetails(it, findLinkedProduct(it.productId)).displayName}
+                        </span>
                         <span className="text-[11px] text-[#7D6669] tabular-nums shrink-0">
-                          {lang === 'bn' ? 'কেনা' : 'Buy'} {formatMoney(lineBuy, lang)} ·{' '}
+                          {lang === 'bn' ? 'কেনা' : 'Buy'}{' '}
+                          {showCostProfit ? formatMoney(lineBuy, lang) : '••••'} ·{' '}
                           {lang === 'bn' ? 'বিক্রি' : 'Sell'} {formatMoney(lineSell, lang)} ·{' '}
-                          <strong className={lineLoss ? 'text-red-600' : 'text-emerald-700'}>
-                            {lineLoss ? `-${formatMoney(Math.abs(lineDiff), lang)}` : formatMoney(lineDiff, lang)}
+                          <strong
+                            className={
+                              !showCostProfit
+                                ? 'text-[#8C7577]'
+                                : lineLoss
+                                ? 'text-red-600'
+                                : 'text-emerald-700'
+                            }
+                          >
+                            {!showCostProfit
+                              ? '••••'
+                              : lineLoss
+                              ? `-${formatMoney(Math.abs(lineDiff), lang)}`
+                              : formatMoney(lineDiff, lang)}
                           </strong>
                         </span>
                       </div>

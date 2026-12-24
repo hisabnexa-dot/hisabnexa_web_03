@@ -38,6 +38,12 @@ import {
 import { ProductDetailsModal } from './ProductDetailsModal';
 import { CalendarDatePicker } from './CalendarDatePicker';
 import { getSessionPermissions } from '../utils/permissions';
+import {
+  getColorStockQty,
+  getColorSwatchClass,
+  getMergedProductColors,
+  parseProductDisplay,
+} from '../utils/productDisplay';
 
 interface StockViewProps {
   lang: Language;
@@ -873,40 +879,123 @@ export const StockView: React.FC<StockViewProps> = ({
                       } ${inCart ? 'bg-[#FFF9F9]' : ''}`}
                       title={lang === 'bn' ? 'বিস্তারিত দেখতে ক্লিক করুন' : 'Click to view details'}
                     >
-                      <td className="py-1.5 px-3">
-                        <div className="flex items-center gap-2">
-                          <ProductDeviceAvatar
-                            product={p}
-                            imgBroken={Boolean(brokenImages[p.id])}
-                            onImageError={() =>
-                              setBrokenImages((prev) => ({ ...prev, [p.id]: true }))
-                            }
-                            sizeClass="w-8 h-8"
-                            iconClass="w-4 h-4"
-                            roundedClass="rounded-lg"
-                          />
-                          <div className="min-w-0 leading-tight">
-                            <div className="font-bold text-[#1F1214] truncate max-w-[230px]">
-                              {p.name}
+                      <td className="py-2 px-3 align-top">
+                        {(() => {
+                          const {
+                            displayName,
+                            ramLabel,
+                            romLabel,
+                            hasRamRom,
+                          } = parseProductDisplay(p);
+                          const colorList = getMergedProductColors(p);
+                          return (
+                            <div className="flex items-start gap-2.5">
+                              <ProductDeviceAvatar
+                                product={p}
+                                imgBroken={Boolean(brokenImages[p.id])}
+                                onImageError={() =>
+                                  setBrokenImages((prev) => ({ ...prev, [p.id]: true }))
+                                }
+                                sizeClass="w-8 h-8 shrink-0 mt-0.5"
+                                iconClass="w-4 h-4"
+                                roundedClass="rounded-lg"
+                              />
+                              <div className="min-w-0 flex-1 max-w-[260px]">
+                                {/* 1. Product Name (clean, without inline RAM/ROM) */}
+                                <div className="font-bold text-[#1F1214] leading-snug break-words">
+                                  {displayName}
+                                </div>
+
+                                {/* 2. Brand + RAM & ROM line below name */}
+                                {(p.brand || hasRamRom) && (
+                                  <div className="mt-0.5 text-[11px] text-[#5E4B4D] flex flex-wrap items-center gap-x-2 gap-y-0.5 leading-snug">
+                                    {p.brand && (
+                                      <span className="font-semibold text-[#7D6669]">{p.brand}</span>
+                                    )}
+                                    {ramLabel && (
+                                      <span className="font-bold text-[#1F1214] tabular-nums">
+                                        {lang === 'bn' ? 'র‍্যাম:' : 'RAM:'} {ramLabel}
+                                      </span>
+                                    )}
+                                    {romLabel && (
+                                      <span className="font-bold text-[#1F1214] tabular-nums">
+                                        {lang === 'bn' ? 'রোম:' : 'ROM:'} {romLabel}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+
+                                {/* 3. Framed Colors Box (4-sided border) + Cart/Issue below */}
+                                {(colorList.length > 0 || inCart || p.issue) && (
+                                  <div className="mt-1.5 space-y-1">
+                                    {colorList.length > 0 && (
+                                      <div className="rounded-lg border border-[#DECED0] bg-[#FCF9F9] px-2 py-1.5 space-y-1">
+                                        <div className="text-[10px] font-bold text-[#6B5356] leading-none">
+                                          {lang === 'bn' ? 'কালার' : 'Color'}
+                                        </div>
+                                        <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                                          {colorList.map((clr, idx) => {
+                                            const swatchCls = getColorSwatchClass(clr);
+                                            const explicitQty = getColorStockQty(p, clr);
+                                            const colorQty =
+                                              explicitQty !== undefined
+                                                ? explicitQty
+                                                : colorList.length === 1
+                                                ? p.stockQty
+                                                : undefined;
+                                            return (
+                                              <span
+                                                key={`${clr}-${idx}`}
+                                                className="inline-flex items-center gap-1 pl-1.5 pr-1 py-0.5 rounded-full bg-white border border-[#E5D6D7] text-[10px] font-semibold text-[#3B2A2C] leading-none"
+                                              >
+                                                <span
+                                                  className={`w-2 h-2 rounded-full border border-black/15 shrink-0 ${swatchCls}`}
+                                                />
+                                                <span>{clr}</span>
+                                                {colorQty !== undefined && (
+                                                  <span
+                                                    className={`ml-0.5 inline-flex items-center justify-center min-w-[16px] h-4 px-1 rounded-full text-[9px] font-extrabold tabular-nums ${
+                                                      colorQty <= 0
+                                                        ? 'bg-red-100 text-red-700'
+                                                        : 'bg-[#8C0D18] text-white'
+                                                    }`}
+                                                    title={
+                                                      lang === 'bn'
+                                                        ? `${clr} স্টক: ${formatCount(colorQty, lang)}`
+                                                        : `${clr} stock: ${formatCount(colorQty, lang)}`
+                                                    }
+                                                  >
+                                                    {formatCount(colorQty, lang)}
+                                                  </span>
+                                                )}
+                                              </span>
+                                            );
+                                          })}
+                                        </div>
+                                      </div>
+                                    )}
+                                    {(inCart || p.issue) && (
+                                      <div className="flex flex-wrap items-center gap-x-2 text-[10px] leading-snug">
+                                        {inCart && (
+                                          <span className="font-bold text-[#8C0D18] tabular-nums">
+                                            {lang === 'bn'
+                                              ? `কার্টে ${formatCount(inCart.qty, lang)}`
+                                              : `Cart ${formatCount(inCart.qty, lang)}`}
+                                          </span>
+                                        )}
+                                        {p.issue && (
+                                          <span className="font-semibold text-amber-800">
+                                            {lang === 'bn' ? 'ইস্যু:' : 'Issue:'} {p.issue}
+                                          </span>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
                             </div>
-                            <div className="text-[11px] text-[#7D6669] truncate">
-                              {p.brand}
-                              {p.colors.length > 0 ? ` · ${p.colors.join(', ')}` : ''}
-                              {inCart && (
-                                <span className="ml-1.5 font-bold text-[#8C0D18] tabular-nums">
-                                  {lang === 'bn'
-                                    ? `· কার্টে ${formatCount(inCart.qty, lang)}`
-                                    : `· Cart ${formatCount(inCart.qty, lang)}`}
-                                </span>
-                              )}
-                              {p.issue && (
-                                <span className="ml-1.5 font-semibold text-amber-800">
-                                  · {lang === 'bn' ? 'ইস্যু:' : 'Issue:'} {p.issue}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        </div>
+                          );
+                        })()}
                       </td>
 
                       <td className="py-1.5 px-2.5 text-[11px] font-mono-num text-[#4B393B] whitespace-nowrap">

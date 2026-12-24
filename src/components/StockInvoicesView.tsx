@@ -14,11 +14,12 @@ import {
   InvoicePaymentStatus,
   Language,
   NavTab,
+  Product,
   SaleInvoice,
   ShopSettings,
   StockInvoice,
 } from '../types';
-import { formatCount, formatMoney, formatUnitLabel, roundStockQty, TEXT } from '../data/translations';
+import { formatCount, formatMoney, formatUnitLabel, roundStockQty, TEXT, toLocalISODate } from '../data/translations';
 import { downloadStockInvoicePdf } from '../services/pdfInvoiceService';
 import { InvoicesSummaryHeader } from './InvoicesSummaryHeader';
 
@@ -26,6 +27,7 @@ interface StockInvoicesViewProps {
   lang: Language;
   stockInvoices: StockInvoice[];
   salesInvoices: SaleInvoice[];
+  products?: Product[];
   session: ActiveSession;
   shopSettings: ShopSettings;
   onNavigate: (tab: NavTab) => void;
@@ -40,6 +42,7 @@ export const StockInvoicesView: React.FC<StockInvoicesViewProps> = ({
   lang,
   stockInvoices,
   salesInvoices,
+  products = [],
   session,
   shopSettings,
   onNavigate,
@@ -67,14 +70,15 @@ export const StockInvoicesView: React.FC<StockInvoicesViewProps> = ({
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return stockInvoices.filter((inv) => {
+      const pDate = toLocalISODate(inv.purchaseDate || inv.createdAt);
       if (statusFilter !== 'all' && inv.paymentStatus !== statusFilter) return false;
       if (supplierFilter && inv.supplierName !== supplierFilter) return false;
-      if (monthFilter && !inv.purchaseDate.startsWith(monthFilter)) return false;
-      if (fromDate && inv.purchaseDate < fromDate) return false;
-      if (toDate && inv.purchaseDate > toDate) return false;
+      if (monthFilter && !pDate.startsWith(monthFilter)) return false;
+      if (fromDate && pDate < fromDate) return false;
+      if (toDate && pDate > toDate) return false;
       if (q) {
         const itemHay = inv.items.map((i) => i.productName).join(' ');
-        const hay = `${inv.invoiceNo} ${inv.supplierName} ${inv.supplierPhone} ${inv.purchaseDate} ${itemHay}`.toLowerCase();
+        const hay = `${inv.invoiceNo} ${inv.supplierName} ${inv.supplierPhone} ${pDate} ${itemHay}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -373,7 +377,7 @@ export const StockInvoicesView: React.FC<StockInvoicesViewProps> = ({
                           </button>
                           <button
                             type="button"
-                            onClick={() => downloadStockInvoicePdf(inv, shopSettings, lang)}
+                            onClick={() => downloadStockInvoicePdf(inv, shopSettings, lang, products)}
                             className="p-1.5 rounded-lg hover:bg-emerald-50 text-emerald-700 cursor-pointer"
                             title={lang === 'bn' ? 'PDF ডাউনলোড' : 'Download PDF'}
                           >

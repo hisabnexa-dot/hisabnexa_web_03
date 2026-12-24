@@ -141,6 +141,14 @@ export const AuthView: React.FC<AuthViewProps> = ({
                   <span>{errorMsg}</span>
                 </div>
 
+                {diagnostics && (diagnostics.rpcError || typeof diagnostics.rpcRowCount === 'number') && (
+                  <div className="text-[11px] text-red-700/90 bg-white/70 border border-red-100 rounded-xl px-2.5 py-1.5 font-mono-num">
+                    {diagnostics.rpcError
+                      ? `Lookup status: ${diagnostics.rpcError}`
+                      : `Lookup active • Matched rows: ${diagnostics.rpcRowCount}`}
+                  </div>
+                )}
+
                 {isSupabaseConnected && (
                   <div>
                     <button
@@ -249,13 +257,30 @@ export const AuthView: React.FC<AuthViewProps> = ({
               </button>
             </form>
 
-            <div className="pt-2 border-t border-[#F3E9EA] flex items-center justify-between gap-3">
+            <div className="pt-2 border-t border-[#F3E9EA] flex flex-wrap items-center justify-between gap-3">
               <span className="text-xs text-[#7D6669]">
                 {lang === 'bn'
                   ? 'নতুন অ্যাকাউন্ট কেবল মোবাইল অ্যাপ থেকেই খোলা যাবে।'
                   : 'Accounts are created in the mobile app.'}
               </span>
-              {!isSupabaseConnected && (
+              {isSupabaseConnected ? (
+                <button
+                  type="button"
+                  onClick={() => setShowFixSql((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 text-xs font-bold text-[#8C0D18] hover:underline cursor-pointer whitespace-nowrap"
+                >
+                  <DatabaseZap className="w-3.5 h-3.5" />
+                  <span>
+                    {showFixSql
+                      ? lang === 'bn'
+                        ? 'SQL লুকান'
+                        : 'Hide SQL'
+                      : lang === 'bn'
+                      ? 'ফোন লগইন সেটআপ (SQL)'
+                      : 'Phone Login Setup (SQL)'}
+                  </span>
+                </button>
+              ) : (
                 <button
                   type="button"
                   onClick={onDemoAccess}

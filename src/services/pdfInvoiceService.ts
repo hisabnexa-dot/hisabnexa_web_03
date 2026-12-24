@@ -1,11 +1,16 @@
 import { jsPDF } from 'jspdf';
-import { Language, SaleInvoice, ShopSettings, StockInvoice } from '../types';
+import { Language, Product, SaleInvoice, ShopSettings, StockInvoice } from '../types';
 import {
   formatCount,
   formatMoney,
   formatUnitLabel,
   toBnDigits,
 } from '../data/translations';
+import {
+  extractInvoiceItemDetails,
+  getStockInvoiceCornerSkus,
+  getStockItemColorEntries,
+} from '../utils/productDisplay';
 
 const PAGE_W = 794; // A4 width at 96 DPI
 const PAGE_H = 1123; // A4 height at 96 DPI
@@ -69,36 +74,41 @@ function wrapTextLines(
   text: string,
   maxWidth: number
 ): string[] {
-  const clean = String(text || '').trim();
-  if (!clean) return [''];
-  const words = clean.split(/\s+/);
+  const raw = String(text || '').trim();
+  if (!raw) return [''];
+  const paragraphs = raw.split(/\r?\n/);
   const lines: string[] = [];
-  let current = '';
 
-  for (const word of words) {
-    const test = current ? `${current} ${word}` : word;
-    if (ctx.measureText(test).width <= maxWidth) {
-      current = test;
-    } else {
-      if (current) lines.push(current);
-      if (ctx.measureText(word).width > maxWidth) {
-        let slice = '';
-        for (const ch of word) {
-          if (ctx.measureText(slice + ch).width > maxWidth && slice) {
-            lines.push(slice);
-            slice = ch;
-          } else {
-            slice += ch;
-          }
-        }
-        current = slice;
+  for (const para of paragraphs) {
+    const clean = para.trim();
+    if (!clean) continue;
+    const words = clean.split(/\s+/);
+    let current = '';
+    for (const word of words) {
+      const test = current ? `${current} ${word}` : word;
+      if (ctx.measureText(test).width <= maxWidth) {
+        current = test;
       } else {
-        current = word;
+        if (current) lines.push(current);
+        if (ctx.measureText(word).width > maxWidth) {
+          let slice = '';
+          for (const ch of word) {
+            if (ctx.measureText(slice + ch).width > maxWidth && slice) {
+              lines.push(slice);
+              slice = ch;
+            } else {
+              slice += ch;
+            }
+          }
+          current = slice;
+        } else {
+          current = word;
+        }
       }
     }
+    if (current) lines.push(current);
   }
-  if (current) lines.push(current);
-  return lines;
+  return lines.length > 0 ? lines : [''];
 }
 
 interface PdfLineItem {
@@ -129,6 +139,7 @@ interface NormalizedPdfPayload {
   dueAmount: number;
   notes?: string;
   salesmanOrRecorder?: string;
+  cornerSku?: string;
 }
 
 function createPageCanvas(): {
@@ -238,6 +249,26 @@ function drawPageHeader(
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(badgeText, PAGE_W - MARGIN - badgeW / 2, y + 25);
+
+  if (payload.cornerSku) {
+    ctx.font = `700 10px ${FONT_FAMILY}`;
+    const skuText = `SKU: ${payload.cornerSku}`.slice(0, 42);
+    const skuW = Math.min(240, ctx.measureText(skuText).width + 14);
+    drawRoundedRect(
+      ctx,
+      PAGE_W - MARGIN - skuW,
+      y + 42,
+      skuW,
+      19,
+      6,
+      '#FAF5F5',
+      '#E7D7D8'
+    );
+    ctx.fillStyle = '#4B393B';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(skuText, PAGE_W - MARGIN - skuW / 2, y + 51.5);
+  }
 
   y += 68;
   ctx.strokeStyle = '#EFE3E4';
@@ -616,7 +647,8 @@ function formatTimeFromIso(iso: string): string {
 export async function downloadSaleInvoicePdf(
   invoice: SaleInvoice,
   shopSettings: ShopSettings,
-  lang: Language
+  lang: Language,
+  products: Product[] = []
 ): Promise<void> {
   const isBn = lang === 'bn';
   const totalQty = invoice.items.reduce((s, it) => s + Number(it.qty || 0), 0);
@@ -645,13 +677,28 @@ export async function downloadSaleInvoicePdf(
       partyAddress: invoice.customerAddress,
       paymentMethod: invoice.paymentMethod,
       paymentStatusLabel: paymentStatus,
-      items: invoice.items.map((it) => ({
-        name: it.name,
-        subtext: it.variant || [it.brand, it.model].filter(Boolean).join(' ') || undefined,
-        qtyText: `${formatCount(it.qty, lang)} ${formatUnitLabel(it.unit, lang)}`,
-        unitPrice: it.unitPrice,
-        totalPrice: it.totalPrice,
-      })),
+      items: invoice.items.map((it) => {
+        const linked = it.productId ? products.find((p) => p.id === it.productId) || null : null;
+        const d = extractInvoiceItemDetails(it, linked);
+        const ramRomLine = [
+          d.ramLabel ? `${isBn ? 'র‍্যাম' : 'RAM'}: ${d.ramLabel}` : '',
+          d.romLabel ? `${isBn ? 'রোম' : 'ROM'}: ${d.romLabel}` : '',
+          ...d.extraMeta,
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        const colorLine = d.colorLabel
+          ? `${isBn ? 'কালার' : 'Color'}: ${d.colorLabel}`
+          : '';
+        const subLines = [ramRomLine, colorLine].filter(Boolean).join('\n');
+        return {
+          name: d.displayName,
+          subtext: subLines || undefined,
+          qtyText: `${formatCount(it.qty, lang)} ${formatUnitLabel(it.unit, lang)}`,
+          unitPrice: it.unitPrice,
+          totalPrice: it.totalPrice,
+        };
+      }),
       totalQtySummary: isBn
         ? `${toBnDigits(invoice.items.length)}টি পণ্য • ${formatCount(totalQty, lang)}`
         : `${invoice.items.length} Items • ${formatCount(totalQty, lang)}`,
@@ -673,10 +720,12 @@ export async function downloadSaleInvoicePdf(
 export async function downloadStockInvoicePdf(
   invoice: StockInvoice,
   shopSettings: ShopSettings,
-  lang: Language
+  lang: Language,
+  products: Product[] = []
 ): Promise<void> {
   const isBn = lang === 'bn';
   const totalQty = invoice.items.reduce((s, it) => s + Number(it.qty || 0), 0);
+  const cornerSkus = getStockInvoiceCornerSkus(invoice, products);
   const statusMap = {
     paid: isBn ? 'পরিশোধিত' : 'Paid',
     partial: isBn ? 'আংশিক পরিশোধ' : 'Partial',
@@ -695,23 +744,35 @@ export async function downloadStockInvoicePdf(
       partyAddress: invoice.supplierAddress,
       paymentMethod: invoice.paymentMethod,
       paymentStatusLabel: statusMap[invoice.paymentStatus] || invoice.paymentStatus,
-      items: invoice.items.map((it) => ({
-        name: it.productName,
-        subtext:
-          [
-            it.brand,
-            it.model,
-            it.color ? `${lang === 'en' ? 'Color' : 'কালার'}: ${it.color}` : '',
-            it.ram || it.rom ? [it.ram, it.rom].filter(Boolean).join('/') : '',
-            it.imeiOrSerial ? `IMEI/SN: ${it.imeiOrSerial}` : '',
-            it.sku ? `SKU: ${it.sku}` : '',
-          ]
-            .filter(Boolean)
-            .join(' · ') || undefined,
-        qtyText: `${formatCount(it.qty, lang)} ${formatUnitLabel(it.unit, lang)}`,
-        unitPrice: it.unitPrice,
-        totalPrice: it.totalPrice,
-      })),
+      cornerSku: cornerSkus.length > 0 ? cornerSkus.join(', ') : undefined,
+      items: invoice.items.map((it) => {
+        const linkedProduct = products.find((p) => p.id === it.productId) || null;
+        const d = extractInvoiceItemDetails(it, linkedProduct);
+        const unitLbl = formatUnitLabel(it.unit, lang);
+        const ramRomLine = [
+          d.ramLabel ? `${isBn ? 'র‍্যাম' : 'RAM'}: ${d.ramLabel}` : '',
+          d.romLabel ? `${isBn ? 'রোম' : 'ROM'}: ${d.romLabel}` : '',
+          it.imeiOrSerial ? `IMEI/SN: ${it.imeiOrSerial}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        const colorLines = getStockItemColorEntries(it, linkedProduct).map((entry, cIdx) => {
+          const numLbl = isBn ? `${toBnDigits(cIdx + 1)}.` : `${cIdx + 1}.`;
+          const qtyPart =
+            entry.qty !== undefined
+              ? ` - ${formatCount(entry.qty, lang)} ${unitLbl}`
+              : '';
+          return `${numLbl} ${entry.color}${qtyPart}`;
+        });
+        const subLines = [ramRomLine, ...colorLines].filter(Boolean).join('\n');
+        return {
+          name: d.displayName,
+          subtext: subLines || undefined,
+          qtyText: `${formatCount(it.qty, lang)} ${unitLbl}`,
+          unitPrice: it.unitPrice,
+          totalPrice: it.totalPrice,
+        };
+      }),
       totalQtySummary: isBn
         ? `${toBnDigits(invoice.items.length)}টি পণ্য • ${formatCount(totalQty, lang)}`
         : `${invoice.items.length} Items • ${formatCount(totalQty, lang)}`,

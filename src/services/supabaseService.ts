@@ -19,6 +19,13 @@ import {
   SupabaseTableMapping,
 } from '../types';
 import { roundMoney, roundStockQty, toLocalISODate } from '../data/translations';
+import {
+  extractColorStocksFromRow,
+  extractRamRomFromRow,
+  normalizeColorImeisMap,
+  normalizeColorStocksMap,
+  reconcileProductColorStocksWithSales,
+} from '../utils/productDisplay';
 
 export const DEFAULT_TABLE_MAPPING: SupabaseTableMapping = {
   products: 'products',
@@ -380,11 +387,12 @@ revoke all on function public.complete_sale_atomic(uuid, jsonb) from public, ano
 grant execute on function public.complete_sale_atomic(uuid, jsonb) to authenticated;
 
 
+drop function if exists public.hisabnexa_phone_login_lookup(text);
 create or replace function public.hisabnexa_phone_login_lookup(p_phone text)
 returns table(user_id uuid, email text, phone text, owner_name text, shop_name text)
 language plpgsql
 security definer
-set search_path = public, auth
+set search_path = public, auth, extensions
 as $$
 declare
   v_norm text := translate(coalesce(p_phone, ''), '০১২৩৪৫৬৭৮৯', '0123456789');
@@ -397,63 +405,146 @@ begin
     return;
   end if;
 
-  return query
-  select
-    u.id as user_id,
-    u.email::text as email,
-    coalesce(u.phone, u.raw_user_meta_data->>'phone', u.raw_user_meta_data->>'mobile', '')::text as phone,
-    coalesce(u.raw_user_meta_data->>'owner_name', u.raw_user_meta_data->>'name', u.raw_user_meta_data->>'full_name', 'Owner')::text as owner_name,
-    coalesce(u.raw_user_meta_data->>'shop_name', u.raw_user_meta_data->>'store_name', 'Shop')::text as shop_name
-  from auth.users u
-  where right(regexp_replace(translate(coalesce(u.phone, ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
-     or right(regexp_replace(translate(coalesce(u.raw_user_meta_data->>'phone', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
-     or right(regexp_replace(translate(coalesce(u.raw_user_meta_data->>'mobile', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
-     or right(regexp_replace(translate(coalesce(u.raw_user_meta_data->>'phone_number', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
-     or right(regexp_replace(split_part(coalesce(u.email, ''), '@', 1), '[^0-9]', '', 'g'), 10) = v_tail
-  limit 1;
+  begin
+    return query
+    select
+      u.id as user_id,
+      u.email::text as email,
+      coalesce(
+        nullif(u.phone, ''),
+        nullif(u.raw_user_meta_data->>'phone', ''),
+        nullif(u.raw_user_meta_data->>'mobile', ''),
+        nullif(u.raw_user_meta_data->>'phone_number', ''),
+        nullif(u.raw_app_meta_data->>'phone', ''),
+        ''
+      )::text as phone,
+      coalesce(
+        nullif(u.raw_user_meta_data->>'owner_name', ''),
+        nullif(u.raw_user_meta_data->>'name', ''),
+        nullif(u.raw_user_meta_data->>'full_name', ''),
+        'Owner'
+      )::text as owner_name,
+      coalesce(
+        nullif(u.raw_user_meta_data->>'shop_name', ''),
+        nullif(u.raw_user_meta_data->>'store_name', ''),
+        'Shop'
+      )::text as shop_name
+    from auth.users u
+    where right(regexp_replace(translate(coalesce(u.phone, ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
+       or right(regexp_replace(translate(coalesce(u.raw_user_meta_data->>'phone', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
+       or right(regexp_replace(translate(coalesce(u.raw_user_meta_data->>'mobile', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
+       or right(regexp_replace(translate(coalesce(u.raw_user_meta_data->>'phone_number', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
+       or right(regexp_replace(translate(coalesce(u.raw_user_meta_data->>'owner_phone', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
+       or right(regexp_replace(translate(coalesce(u.raw_user_meta_data->>'shop_phone', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
+       or right(regexp_replace(translate(coalesce(u.raw_user_meta_data->>'contact', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
+       or right(regexp_replace(translate(coalesce(u.raw_app_meta_data->>'phone', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
+       or right(regexp_replace(translate(coalesce(u.raw_app_meta_data->>'mobile', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
+       or right(regexp_replace(split_part(coalesce(u.email, ''), '@', 1), '[^0-9]', '', 'g'), 10) = v_tail
+    limit 1;
 
-  if found then
-    return;
-  end if;
+    if found then
+      return;
+    end if;
+  exception when others then
+    null;
+  end;
 
-  foreach v_tbl in array array['profiles', 'user_profiles', 'users', 'owners', 'shops', 'shop_settings']
+  foreach v_tbl in array array['profiles', 'user_profiles', 'users', 'app_users', 'owners', 'shops', 'shop_profiles', 'shop_settings', 'businesses', 'business_profiles', 'stores', 'merchants', 'accounts']
   loop
     if to_regclass('public.' || v_tbl) is null then
       continue;
     end if;
 
-    for v_found in execute format(
-      'select u.id as user_id,
-              u.email::text as email,
-              coalesce(j->>''phone'', j->>''mobile'', j->>''phone_number'', j->>''owner_phone'', j->>''shop_phone'', u.phone, '''')::text as phone,
-              coalesce(j->>''owner_name'', j->>''name'', j->>''full_name'', u.raw_user_meta_data->>''owner_name'', ''Owner'')::text as owner_name,
-              coalesce(j->>''shop_name'', j->>''store_name'', u.raw_user_meta_data->>''shop_name'', ''Shop'')::text as shop_name
-       from public.%I t
-       cross join lateral to_jsonb(t) as j
-       join auth.users u on u.id::text = coalesce(j->>''user_id'', j->>''owner_id'', j->>''auth_id'', j->>''id'', '''')
-       where right(regexp_replace(translate(coalesce(j->>''phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
-          or right(regexp_replace(translate(coalesce(j->>''mobile'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
-          or right(regexp_replace(translate(coalesce(j->>''phone_number'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
-          or right(regexp_replace(translate(coalesce(j->>''owner_phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
-          or right(regexp_replace(translate(coalesce(j->>''shop_phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
-       limit 1',
-      v_tbl
-    ) using v_tail
-    loop
-      user_id := v_found.user_id;
-      email := v_found.email;
-      phone := v_found.phone;
-      owner_name := v_found.owner_name;
-      shop_name := v_found.shop_name;
-      return next;
-      return;
-    end loop;
+    begin
+      for v_found in execute format(
+        'select u.id as user_id,
+                u.email::text as email,
+                coalesce(nullif(j->>''phone'', ''''), nullif(j->>''mobile'', ''''), nullif(j->>''phone_number'', ''''), nullif(j->>''owner_phone'', ''''), nullif(j->>''shop_phone'', ''''), nullif(j->>''business_phone'', ''''), nullif(j->>''contact'', ''''), nullif(j->>''contact_no'', ''''), nullif(j->>''whatsapp'', ''''), nullif(j->>''tel'', ''''), u.phone, '''')::text as phone,
+                coalesce(nullif(j->>''owner_name'', ''''), nullif(j->>''name'', ''''), nullif(j->>''full_name'', ''''), nullif(u.raw_user_meta_data->>''owner_name'', ''''), ''Owner'')::text as owner_name,
+                coalesce(nullif(j->>''shop_name'', ''''), nullif(j->>''store_name'', ''''), nullif(j->>''business_name'', ''''), nullif(u.raw_user_meta_data->>''shop_name'', ''''), ''Shop'')::text as shop_name
+         from public.%I t
+         cross join lateral to_jsonb(t) as j
+         join auth.users u on u.id::text = coalesce(
+           nullif(j->>''user_id'', ''''),
+           nullif(j->>''owner_id'', ''''),
+           nullif(j->>''auth_id'', ''''),
+           nullif(j->>''auth_user_id'', ''''),
+           nullif(j->>''uid'', ''''),
+           nullif(j->>''created_by'', ''''),
+           nullif(j->>''id'', '''')
+         )
+         where right(regexp_replace(translate(coalesce(j->>''phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+            or right(regexp_replace(translate(coalesce(j->>''mobile'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+            or right(regexp_replace(translate(coalesce(j->>''phone_number'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+            or right(regexp_replace(translate(coalesce(j->>''owner_phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+            or right(regexp_replace(translate(coalesce(j->>''shop_phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+            or right(regexp_replace(translate(coalesce(j->>''business_phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+            or right(regexp_replace(translate(coalesce(j->>''contact'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+            or right(regexp_replace(translate(coalesce(j->>''contact_no'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+            or right(regexp_replace(translate(coalesce(j->>''whatsapp'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+            or right(regexp_replace(translate(coalesce(j->>''tel'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+         limit 1',
+        v_tbl
+      ) using v_tail
+      loop
+        user_id := v_found.user_id;
+        email := v_found.email;
+        phone := v_found.phone;
+        owner_name := v_found.owner_name;
+        shop_name := v_found.shop_name;
+        return next;
+        return;
+      end loop;
+    exception when others then
+      continue;
+    end;
+
+    if to_regclass('public.businesses') is not null and v_tbl <> 'businesses' then
+      begin
+        for v_found in execute format(
+          'select u.id as user_id,
+                  u.email::text as email,
+                  coalesce(nullif(j->>''phone'', ''''), nullif(j->>''mobile'', ''''), nullif(j->>''phone_number'', ''''), nullif(j->>''owner_phone'', ''''), nullif(j->>''shop_phone'', ''''), nullif(j->>''business_phone'', ''''), nullif(j->>''contact'', ''''), nullif(j->>''contact_no'', ''''), nullif(j->>''whatsapp'', ''''), nullif(j->>''tel'', ''''), u.phone, '''')::text as phone,
+                  coalesce(nullif(j->>''owner_name'', ''''), nullif(j->>''name'', ''''), nullif(j->>''full_name'', ''''), nullif(u.raw_user_meta_data->>''owner_name'', ''''), ''Owner'')::text as owner_name,
+                  coalesce(nullif(j->>''shop_name'', ''''), nullif(j->>''store_name'', ''''), nullif(j->>''business_name'', ''''), nullif(bj->>''shop_name'', ''''), nullif(bj->>''business_name'', ''''), nullif(bj->>''name'', ''''), ''Shop'')::text as shop_name
+           from public.%I t
+           cross join lateral to_jsonb(t) as j
+           join public.businesses b on to_jsonb(b)->>''id'' = nullif(j->>''business_id'', '''')
+           cross join lateral to_jsonb(b) as bj
+           join auth.users u on u.id::text = coalesce(nullif(bj->>''owner_id'', ''''), nullif(bj->>''user_id'', ''''), nullif(bj->>''created_by'', ''''))
+           where right(regexp_replace(translate(coalesce(j->>''phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+              or right(regexp_replace(translate(coalesce(j->>''mobile'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+              or right(regexp_replace(translate(coalesce(j->>''phone_number'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+              or right(regexp_replace(translate(coalesce(j->>''shop_phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+              or right(regexp_replace(translate(coalesce(j->>''owner_phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+              or right(regexp_replace(translate(coalesce(j->>''business_phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+              or right(regexp_replace(translate(coalesce(j->>''contact'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+              or right(regexp_replace(translate(coalesce(j->>''contact_no'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+              or right(regexp_replace(translate(coalesce(j->>''whatsapp'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+              or right(regexp_replace(translate(coalesce(j->>''tel'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+           limit 1',
+          v_tbl
+        ) using v_tail
+        loop
+          user_id := v_found.user_id;
+          email := v_found.email;
+          phone := v_found.phone;
+          owner_name := v_found.owner_name;
+          shop_name := v_found.shop_name;
+          return next;
+          return;
+        end loop;
+      exception when others then
+        continue;
+      end;
+    end if;
   end loop;
 end;
 $$;
 
 grant execute on function public.hisabnexa_phone_login_lookup(text) to anon, authenticated;
 
+drop function if exists public.hisabnexa_salesman_login(text, text);
 create or replace function public.hisabnexa_salesman_login(p_phone text, p_password text)
 returns table(
   id text,
@@ -533,38 +624,12 @@ notify pgrst, 'reload schema';
 export const HISABNEXA_LOGIN_FIX_SQL = `-- Run once in Supabase SQL Editor to enable Web Phone Login & Salesman Login
 create extension if not exists pgcrypto;
 
-create table if not exists public.web_qr_sessions (
-  id text primary key,
-  status text not null default 'pending',
-  user_id text,
-  phone text,
-  owner_name text,
-  shop_name text,
-  access_token text,
-  refresh_token text,
-  created_at timestamptz default now(),
-  expires_at timestamptz default (now() + interval '5 minutes')
-);
-
-alter table public.web_qr_sessions enable row level security;
-drop policy if exists "Allow all web_qr_sessions" on public.web_qr_sessions;
-drop policy if exists "qr_insert_pending" on public.web_qr_sessions;
-drop policy if exists "qr_select_session" on public.web_qr_sessions;
-drop policy if exists "qr_approve_authenticated" on public.web_qr_sessions;
-drop policy if exists "qr_delete_own" on public.web_qr_sessions;
-revoke all on table public.web_qr_sessions from anon;
-grant select, insert on table public.web_qr_sessions to anon;
-grant select, insert, update, delete on table public.web_qr_sessions to authenticated;
-create policy "qr_insert_pending" on public.web_qr_sessions for insert to anon, authenticated with check (status = 'pending' or (auth.uid() is not null and user_id = auth.uid()::text));
-create policy "qr_select_session" on public.web_qr_sessions for select to anon, authenticated using (expires_at is null or expires_at > now());
-create policy "qr_approve_authenticated" on public.web_qr_sessions for update to authenticated using (status = 'pending' or user_id = auth.uid()::text) with check (user_id = auth.uid()::text);
-create policy "qr_delete_own" on public.web_qr_sessions for delete to authenticated using (user_id = auth.uid()::text);
-
+drop function if exists public.hisabnexa_phone_login_lookup(text);
 create or replace function public.hisabnexa_phone_login_lookup(p_phone text)
 returns table(user_id uuid, email text, phone text, owner_name text, shop_name text)
 language plpgsql
 security definer
-set search_path = public, auth
+set search_path = public, auth, extensions
 as $$
 declare
   v_norm text := translate(coalesce(p_phone, ''), '০১২৩৪৫৬৭৮৯', '0123456789');
@@ -577,61 +642,144 @@ begin
     return;
   end if;
 
-  return query
-  select
-    u.id as user_id,
-    u.email::text as email,
-    coalesce(u.phone, u.raw_user_meta_data->>'phone', u.raw_user_meta_data->>'mobile', '')::text as phone,
-    coalesce(u.raw_user_meta_data->>'owner_name', u.raw_user_meta_data->>'name', u.raw_user_meta_data->>'full_name', 'Owner')::text as owner_name,
-    coalesce(u.raw_user_meta_data->>'shop_name', u.raw_user_meta_data->>'store_name', 'Shop')::text as shop_name
-  from auth.users u
-  where right(regexp_replace(translate(coalesce(u.phone, ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
-     or right(regexp_replace(translate(coalesce(u.raw_user_meta_data->>'phone', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
-     or right(regexp_replace(translate(coalesce(u.raw_user_meta_data->>'mobile', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
-     or right(regexp_replace(translate(coalesce(u.raw_user_meta_data->>'phone_number', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
-     or right(regexp_replace(split_part(coalesce(u.email, ''), '@', 1), '[^0-9]', '', 'g'), 10) = v_tail
-  limit 1;
+  begin
+    return query
+    select
+      u.id as user_id,
+      u.email::text as email,
+      coalesce(
+        nullif(u.phone, ''),
+        nullif(u.raw_user_meta_data->>'phone', ''),
+        nullif(u.raw_user_meta_data->>'mobile', ''),
+        nullif(u.raw_user_meta_data->>'phone_number', ''),
+        nullif(u.raw_app_meta_data->>'phone', ''),
+        ''
+      )::text as phone,
+      coalesce(
+        nullif(u.raw_user_meta_data->>'owner_name', ''),
+        nullif(u.raw_user_meta_data->>'name', ''),
+        nullif(u.raw_user_meta_data->>'full_name', ''),
+        'Owner'
+      )::text as owner_name,
+      coalesce(
+        nullif(u.raw_user_meta_data->>'shop_name', ''),
+        nullif(u.raw_user_meta_data->>'store_name', ''),
+        'Shop'
+      )::text as shop_name
+    from auth.users u
+    where right(regexp_replace(translate(coalesce(u.phone, ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
+       or right(regexp_replace(translate(coalesce(u.raw_user_meta_data->>'phone', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
+       or right(regexp_replace(translate(coalesce(u.raw_user_meta_data->>'mobile', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
+       or right(regexp_replace(translate(coalesce(u.raw_user_meta_data->>'phone_number', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
+       or right(regexp_replace(translate(coalesce(u.raw_user_meta_data->>'owner_phone', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
+       or right(regexp_replace(translate(coalesce(u.raw_user_meta_data->>'shop_phone', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
+       or right(regexp_replace(translate(coalesce(u.raw_user_meta_data->>'contact', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
+       or right(regexp_replace(translate(coalesce(u.raw_app_meta_data->>'phone', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
+       or right(regexp_replace(translate(coalesce(u.raw_app_meta_data->>'mobile', ''), '০১২৩৪৫৬৭৮৯', '0123456789'), '[^0-9]', '', 'g'), 10) = v_tail
+       or right(regexp_replace(split_part(coalesce(u.email, ''), '@', 1), '[^0-9]', '', 'g'), 10) = v_tail
+    limit 1;
 
-  if found then
-    return;
-  end if;
+    if found then
+      return;
+    end if;
+  exception when others then
+    null;
+  end;
 
-  foreach v_tbl in array array['profiles', 'user_profiles', 'users', 'owners', 'shops', 'shop_settings']
+  foreach v_tbl in array array['profiles', 'user_profiles', 'users', 'app_users', 'owners', 'shops', 'shop_profiles', 'shop_settings', 'businesses', 'business_profiles', 'stores', 'merchants', 'accounts']
   loop
     if to_regclass('public.' || v_tbl) is null then
       continue;
     end if;
 
-    for v_found in execute format(
-      'select u.id as user_id,
-              u.email::text as email,
-              coalesce(j->>''phone'', j->>''mobile'', j->>''phone_number'', j->>''owner_phone'', j->>''shop_phone'', u.phone, '''')::text as phone,
-              coalesce(j->>''owner_name'', j->>''name'', j->>''full_name'', u.raw_user_meta_data->>''owner_name'', ''Owner'')::text as owner_name,
-              coalesce(j->>''shop_name'', j->>''store_name'', u.raw_user_meta_data->>''shop_name'', ''Shop'')::text as shop_name
-       from public.%I t
-       cross join lateral to_jsonb(t) as j
-       join auth.users u on u.id::text = coalesce(j->>''user_id'', j->>''owner_id'', j->>''auth_id'', j->>''id'', '''')
-       where right(regexp_replace(translate(coalesce(j->>''phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
-          or right(regexp_replace(translate(coalesce(j->>''mobile'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
-          or right(regexp_replace(translate(coalesce(j->>''phone_number'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
-          or right(regexp_replace(translate(coalesce(j->>''owner_phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
-          or right(regexp_replace(translate(coalesce(j->>''shop_phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
-       limit 1',
-      v_tbl
-    ) using v_tail
-    loop
-      user_id := v_found.user_id;
-      email := v_found.email;
-      phone := v_found.phone;
-      owner_name := v_found.owner_name;
-      shop_name := v_found.shop_name;
-      return next;
-      return;
-    end loop;
+    begin
+      for v_found in execute format(
+        'select u.id as user_id,
+                u.email::text as email,
+                coalesce(nullif(j->>''phone'', ''''), nullif(j->>''mobile'', ''''), nullif(j->>''phone_number'', ''''), nullif(j->>''owner_phone'', ''''), nullif(j->>''shop_phone'', ''''), nullif(j->>''business_phone'', ''''), nullif(j->>''contact'', ''''), nullif(j->>''contact_no'', ''''), nullif(j->>''whatsapp'', ''''), nullif(j->>''tel'', ''''), u.phone, '''')::text as phone,
+                coalesce(nullif(j->>''owner_name'', ''''), nullif(j->>''name'', ''''), nullif(j->>''full_name'', ''''), nullif(u.raw_user_meta_data->>''owner_name'', ''''), ''Owner'')::text as owner_name,
+                coalesce(nullif(j->>''shop_name'', ''''), nullif(j->>''store_name'', ''''), nullif(j->>''business_name'', ''''), nullif(u.raw_user_meta_data->>''shop_name'', ''''), ''Shop'')::text as shop_name
+         from public.%I t
+         cross join lateral to_jsonb(t) as j
+         join auth.users u on u.id::text = coalesce(
+           nullif(j->>''user_id'', ''''),
+           nullif(j->>''owner_id'', ''''),
+           nullif(j->>''auth_id'', ''''),
+           nullif(j->>''auth_user_id'', ''''),
+           nullif(j->>''uid'', ''''),
+           nullif(j->>''created_by'', ''''),
+           nullif(j->>''id'', '''')
+         )
+         where right(regexp_replace(translate(coalesce(j->>''phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+            or right(regexp_replace(translate(coalesce(j->>''mobile'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+            or right(regexp_replace(translate(coalesce(j->>''phone_number'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+            or right(regexp_replace(translate(coalesce(j->>''owner_phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+            or right(regexp_replace(translate(coalesce(j->>''shop_phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+            or right(regexp_replace(translate(coalesce(j->>''business_phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+            or right(regexp_replace(translate(coalesce(j->>''contact'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+            or right(regexp_replace(translate(coalesce(j->>''contact_no'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+            or right(regexp_replace(translate(coalesce(j->>''whatsapp'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+            or right(regexp_replace(translate(coalesce(j->>''tel'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+         limit 1',
+        v_tbl
+      ) using v_tail
+      loop
+        user_id := v_found.user_id;
+        email := v_found.email;
+        phone := v_found.phone;
+        owner_name := v_found.owner_name;
+        shop_name := v_found.shop_name;
+        return next;
+        return;
+      end loop;
+    exception when others then
+      continue;
+    end;
+
+    if to_regclass('public.businesses') is not null and v_tbl <> 'businesses' then
+      begin
+        for v_found in execute format(
+          'select u.id as user_id,
+                  u.email::text as email,
+                  coalesce(nullif(j->>''phone'', ''''), nullif(j->>''mobile'', ''''), nullif(j->>''phone_number'', ''''), nullif(j->>''owner_phone'', ''''), nullif(j->>''shop_phone'', ''''), nullif(j->>''business_phone'', ''''), nullif(j->>''contact'', ''''), nullif(j->>''contact_no'', ''''), nullif(j->>''whatsapp'', ''''), nullif(j->>''tel'', ''''), u.phone, '''')::text as phone,
+                  coalesce(nullif(j->>''owner_name'', ''''), nullif(j->>''name'', ''''), nullif(j->>''full_name'', ''''), nullif(u.raw_user_meta_data->>''owner_name'', ''''), ''Owner'')::text as owner_name,
+                  coalesce(nullif(j->>''shop_name'', ''''), nullif(j->>''store_name'', ''''), nullif(j->>''business_name'', ''''), nullif(bj->>''shop_name'', ''''), nullif(bj->>''business_name'', ''''), nullif(bj->>''name'', ''''), ''Shop'')::text as shop_name
+           from public.%I t
+           cross join lateral to_jsonb(t) as j
+           join public.businesses b on to_jsonb(b)->>''id'' = nullif(j->>''business_id'', '''')
+           cross join lateral to_jsonb(b) as bj
+           join auth.users u on u.id::text = coalesce(nullif(bj->>''owner_id'', ''''), nullif(bj->>''user_id'', ''''), nullif(bj->>''created_by'', ''''))
+           where right(regexp_replace(translate(coalesce(j->>''phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+              or right(regexp_replace(translate(coalesce(j->>''mobile'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+              or right(regexp_replace(translate(coalesce(j->>''phone_number'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+              or right(regexp_replace(translate(coalesce(j->>''shop_phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+              or right(regexp_replace(translate(coalesce(j->>''owner_phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+              or right(regexp_replace(translate(coalesce(j->>''business_phone'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+              or right(regexp_replace(translate(coalesce(j->>''contact'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+              or right(regexp_replace(translate(coalesce(j->>''contact_no'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+              or right(regexp_replace(translate(coalesce(j->>''whatsapp'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+              or right(regexp_replace(translate(coalesce(j->>''tel'', ''''), ''০১২৩৪৫৬৭৮৯'', ''0123456789''), ''[^0-9]'', '''', ''g''), 10) = $1
+           limit 1',
+          v_tbl
+        ) using v_tail
+        loop
+          user_id := v_found.user_id;
+          email := v_found.email;
+          phone := v_found.phone;
+          owner_name := v_found.owner_name;
+          shop_name := v_found.shop_name;
+          return next;
+          return;
+        end loop;
+      exception when others then
+        continue;
+      end;
+    end if;
   end loop;
 end;
 $$;
 
+drop function if exists public.hisabnexa_salesman_login(text, text);
 create or replace function public.hisabnexa_salesman_login(p_phone text, p_password text)
 returns table(
   id text,
@@ -669,10 +817,18 @@ begin
     end if;
 
     v_stored := coalesce(v_j->>'password', '');
-    v_matched := v_stored <> '' and (
-      v_stored = p_password
-      or lower(v_stored) = encode(digest(p_password, 'sha256'), 'hex')
-    );
+    v_matched := false;
+    if v_stored <> '' then
+      if v_stored = p_password then
+        v_matched := true;
+      else
+        begin
+          v_matched := lower(v_stored) = encode(extensions.digest(p_password, 'sha256'), 'hex');
+        exception when others then
+          v_matched := false;
+        end;
+      end if;
+    end if;
 
     if v_matched then
       v_blocked := coalesce((v_j->>'is_blocked')::boolean, false)
@@ -686,10 +842,10 @@ begin
       end;
 
       id := coalesce(v_j->>'id', '');
-      user_id := nullif(coalesce(v_j->>'user_id', v_j->>'owner_id', ''), '');
+      user_id := nullif(coalesce(nullif(v_j->>'user_id', ''), nullif(v_j->>'owner_id', ''), ''), '');
       business_id := nullif(coalesce(v_j->>'business_id', ''), '');
-      name := coalesce(v_j->>'name', v_j->>'salesman_name', 'Salesman');
-      phone := coalesce(v_j->>'phone', v_j->>'mobile', p_phone);
+      name := coalesce(nullif(v_j->>'name', ''), nullif(v_j->>'salesman_name', ''), 'Salesman');
+      phone := coalesce(nullif(v_j->>'phone', ''), nullif(v_j->>'mobile', ''), p_phone);
       active := v_active;
       hide_phone := coalesce((v_j->>'hide_phone')::boolean, (v_j->>'hidePhone')::boolean, false);
       permissions := case
@@ -778,7 +934,8 @@ export function clearAllSupabaseAuthStorage() {
         if (
           key === 'supabase.auth.token' ||
           (key.startsWith('sb-') && key.includes('auth-token')) ||
-          key === 'hisabnexa_active_session'
+          key === 'hisabnexa_active_session' ||
+          key.startsWith('hn_acct_cache_')
         ) {
           keysToRemove.push(key);
         }
@@ -876,11 +1033,17 @@ export async function inspectSupabaseSchema(
     headers.Authorization = `Bearer ${cleanKey}`;
   }
 
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 2500);
   try {
     const [res, authRes] = await Promise.all([
-      fetch(`${cleanUrl}/rest/v1/`, { headers }),
-      fetch(`${cleanUrl}/auth/v1/settings`, { headers: { apikey: cleanKey } }).catch(() => null),
+      fetch(`${cleanUrl}/rest/v1/`, { headers, signal: controller.signal }),
+      fetch(`${cleanUrl}/auth/v1/settings`, {
+        headers: { apikey: cleanKey },
+        signal: controller.signal,
+      }).catch(() => null),
     ]);
+    clearTimeout(timeoutId);
 
     let phoneAuthEnabled: boolean | undefined;
     if (authRes && authRes.ok) {
@@ -987,6 +1150,7 @@ export async function inspectSupabaseSchema(
     }
 
     if (authRes && authRes.ok) {
+      schemaLoadedForProject.add(`${cleanUrl}::${cleanKey}`);
       return {
         ok: true,
         normalizedUrl: cleanUrl,
@@ -1002,6 +1166,7 @@ export async function inspectSupabaseSchema(
     });
     const probe = await client.from('products').select('*').limit(1);
     if (!probe.error || (probe.status !== 401 && probe.status !== 403)) {
+      schemaLoadedForProject.add(`${cleanUrl}::${cleanKey}`);
       return {
         ok: true,
         normalizedUrl: cleanUrl,
@@ -1021,6 +1186,8 @@ export async function inspectSupabaseSchema(
       error: `Supabase কানেকশন ব্যর্থ হয়েছে (HTTP ${res.status})। Project URL (https://xxx.supabase.co) এবং Publishable Key (sb_publishable_... বা anon key) সঠিক কিনা যাচাই করুন।`,
     };
   } catch (err: any) {
+    clearTimeout(timeoutId);
+    schemaLoadedForProject.add(`${cleanUrl}::${cleanKey}`);
     return {
       ok: false,
       normalizedUrl: cleanUrl,
@@ -1333,9 +1500,58 @@ export function normalizeProductRow(row: Record<string, any>): Product {
       [row.brand || row.company, row.model || row.model_name].filter(Boolean).join(' ') ||
       'Unnamed Product',
     unit: normalizeUnitValue(row.unit ?? row.product_unit ?? row.unit_name),
-    ram: row.ram || '',
-    rom: row.rom || row.storage || '',
-    colors: parseJsonArray<string>(row.colors ?? row.color),
+    ram: (() => {
+      const extracted = extractRamRomFromRow(row);
+      return extracted.ram;
+    })(),
+    rom: (() => {
+      const extracted = extractRamRomFromRow(row);
+      return extracted.rom;
+    })(),
+    colors: (() => {
+      const rawColors = parseJsonArray<string>(
+        row.colors ??
+          row.color ??
+          row.colours ??
+          row.colour ??
+          row.color_variants ??
+          row.available_colors
+      );
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const entry of rawColors) {
+        const str =
+          typeof entry === 'string'
+            ? entry
+            : entry && typeof entry === 'object'
+            ? String((entry as any).color ?? (entry as any).colour ?? (entry as any).name ?? (entry as any).label ?? '')
+            : String(entry ?? '');
+        for (const part of str.split(/[,;|•·/\n&]+/)) {
+          const clean = part.trim();
+          if (!clean) continue;
+          const k = clean.toLowerCase();
+          if (seen.has(k)) continue;
+          seen.add(k);
+          out.push(clean);
+        }
+      }
+      const extractedStocks = extractColorStocksFromRow(row);
+      if (extractedStocks) {
+        for (const ck of Object.keys(extractedStocks)) {
+          const clean = ck.trim();
+          if (!clean) continue;
+          const k = clean.toLowerCase();
+          if (seen.has(k)) continue;
+          seen.add(k);
+          out.push(clean);
+        }
+      }
+      return out;
+    })(),
+    colorStocks: extractColorStocksFromRow(row) ?? normalizeColorStocksMap(row.color_stocks),
+    colorImeis: normalizeColorImeisMap(row.color_imeis ?? row.colorImeis ?? row.imei_by_color),
+    supplierName: String(row.supplier_name ?? row.supplierName ?? row.supplier ?? '').trim() || undefined,
+    supplierPhone: String(row.supplier_phone ?? row.supplierPhone ?? row.vendor_phone ?? '').trim() || undefined,
     imeiOrSerial: row.imei_or_serial || row.imei || row.serial || row.serial_number || '',
     purchasePrice: pickPreferredMoneyFromRow(row, [
       'purchase_price',
@@ -1513,6 +1729,14 @@ export function toProductRow(
       const t = colTypes?.get('color')?.type;
       row.color = t === 'array' ? p.colors : p.colors.join(', ');
     }
+    if (cols.has('color_stocks') && p.colorStocks && Object.keys(p.colorStocks).length > 0) {
+      row.color_stocks = p.colorStocks;
+    }
+    if (cols.has('color_imeis') && p.colorImeis && Object.keys(p.colorImeis).length > 0) {
+      row.color_imeis = p.colorImeis;
+    }
+    if (cols.has('supplier_name') && p.supplierName) row.supplier_name = p.supplierName;
+    if (cols.has('supplier_phone') && p.supplierPhone) row.supplier_phone = p.supplierPhone;
 
     // Active / visibility flags so mobile queries filtering active products never hide web additions
     if (cols.has('is_active') && colTypes?.get('is_active')?.type === 'boolean') row.is_active = true;
@@ -1938,9 +2162,15 @@ export function toSaleRow(
       if (cols.has('unit_price') && row.unit_price === undefined) row.unit_price = firstItem.unitPrice;
       if (cols.has('purchase_price') && row.purchase_price === undefined) row.purchase_price = firstItem.purchasePrice;
     }
-    if (!cols.has('invoice_no')) {
-      if (cols.has('invoice_number')) row.invoice_number = s.invoiceNo;
-      else if (cols.has('memo_no')) row.memo_no = s.invoiceNo;
+    if (cols.has('invoice_number') && row.invoice_number === undefined) {
+      row.invoice_number = s.invoiceNo;
+    }
+    if (cols.has('invoice_no') && row.invoice_no === undefined) {
+      row.invoice_no = s.invoiceNo;
+    }
+    if (!cols.has('invoice_no') && !cols.has('invoice_number')) {
+      if (cols.has('memo_no')) row.memo_no = s.invoiceNo;
+      else if (cols.has('bill_no')) row.bill_no = s.invoiceNo;
     }
     if (!cols.has('sale_date') && cols.has('date')) {
       row.date = s.saleDate;
@@ -1961,6 +2191,11 @@ export function toSaleRow(
     if (!cols.has('profit') && cols.has('net_profit')) {
       row.net_profit = s.profit;
     }
+  }
+
+  // Always include invoice_number on unknown schemas so NOT NULL sales.invoice_number succeeds on first try
+  if ((!cols || cols.size === 0) && row.invoice_number === undefined && s.invoiceNo) {
+    row.invoice_number = s.invoiceNo;
   }
 
   const effectiveBiz = isUuid(businessId) ? businessId : resolvedBusinessIdCache;
@@ -2463,6 +2698,44 @@ export function normalizeStockInvoiceRow(row: Record<string, any>): StockInvoice
         ? roundMoney(buyUnitPrice * qty)
         : rawLineTotal;
 
+    const itemColorStocks =
+      extractColorStocksFromRow(it) ??
+      (rawItems.length === 1 ? extractColorStocksFromRow(row) : undefined);
+    const rawColorSource = it.colors ?? it.color ?? it.colour ?? (rawItems.length === 1 ? row.colors ?? row.color ?? row.colour : '');
+    const colorParts: string[] = [];
+    const seenColorKeys = new Set<string>();
+    const pushColorName = (v: unknown) => {
+      const str =
+        typeof v === 'string'
+          ? v
+          : v && typeof v === 'object'
+          ? String((v as any).color ?? (v as any).colour ?? (v as any).color_name ?? (v as any).colorName ?? (v as any).name ?? (v as any).label ?? '')
+          : '';
+      for (const seg of str.split(/[,;|•·/\n&]+/)) {
+        const clean = seg.trim();
+        if (!clean) continue;
+        const k = clean.toLowerCase();
+        if (seenColorKeys.has(k)) continue;
+        seenColorKeys.add(k);
+        colorParts.push(clean);
+      }
+    };
+    if (Array.isArray(rawColorSource)) rawColorSource.forEach(pushColorName);
+    else if (rawColorSource && typeof rawColorSource === 'object') {
+      Object.keys(rawColorSource as Record<string, any>).forEach(pushColorName);
+    } else if (typeof rawColorSource === 'string') {
+      const trimmed = rawColorSource.trim();
+      if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+        const arr = parseJsonArray<any>(trimmed);
+        if (arr.length > 0) arr.forEach(pushColorName);
+      } else {
+        pushColorName(trimmed);
+      }
+    }
+    if (itemColorStocks) {
+      Object.keys(itemColorStocks).forEach(pushColorName);
+    }
+
     return {
       id: String(it.id ?? `sitem-${idx}`),
       productId: String(it.productId ?? it.product_id ?? it.item_id ?? it.itemId ?? ''),
@@ -2470,7 +2743,8 @@ export function normalizeStockInvoiceRow(row: Record<string, any>): StockInvoice
       sku: it.sku ?? it.code ?? it.product_code ?? '',
       brand: it.brand ?? it.brand_name ?? '',
       model: it.model ?? it.model_name ?? '',
-      color: Array.isArray(it.colors) ? it.colors.join(', ') : String(it.color ?? it.colour ?? ''),
+      color: colorParts.join(', '),
+      colorStocks: itemColorStocks,
       ram: it.ram ?? '',
       rom: it.rom ?? it.storage ?? '',
       imeiOrSerial: it.imeiOrSerial ?? it.imei_or_serial ?? it.imei ?? it.serial ?? '',
@@ -2511,6 +2785,38 @@ export function normalizeStockInvoiceRow(row: Record<string, any>): StockInvoice
         Number.isFinite(explicitBuy) && explicitBuy > 0 ? explicitBuy : fallbackRate
       );
       const topLineTotal = roundMoney(topUnitPrice * topQty);
+      const topColorStocks = extractColorStocksFromRow(row);
+      const topColorParts: string[] = [];
+      const seenTopColors = new Set<string>();
+      const pushTopColor = (v: unknown) => {
+        const str =
+          typeof v === 'string'
+            ? v
+            : v && typeof v === 'object'
+            ? String((v as any).color ?? (v as any).colour ?? (v as any).color_name ?? (v as any).colorName ?? (v as any).name ?? (v as any).label ?? '')
+            : '';
+        for (const seg of str.split(/[,;|•·/\n&]+/)) {
+          const clean = seg.trim();
+          if (!clean) continue;
+          const k = clean.toLowerCase();
+          if (seenTopColors.has(k)) continue;
+          seenTopColors.add(k);
+          topColorParts.push(clean);
+        }
+      };
+      const rawTopColor = row.colors ?? row.color ?? row.colour ?? '';
+      if (Array.isArray(rawTopColor)) rawTopColor.forEach(pushTopColor);
+      else if (rawTopColor && typeof rawTopColor === 'object') {
+        Object.keys(rawTopColor as Record<string, any>).forEach(pushTopColor);
+      } else if (typeof rawTopColor === 'string') {
+        const trimmed = rawTopColor.trim();
+        if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+          parseJsonArray<any>(trimmed).forEach(pushTopColor);
+        } else {
+          pushTopColor(trimmed);
+        }
+      }
+      if (topColorStocks) Object.keys(topColorStocks).forEach(pushTopColor);
       items = [
         {
           id: `${row.id ?? 'pur'}-item-0`,
@@ -2519,7 +2825,8 @@ export function normalizeStockInvoiceRow(row: Record<string, any>): StockInvoice
           sku: row.sku ?? row.code ?? row.product_code ?? '',
           brand: row.brand ?? row.brand_name ?? '',
           model: row.model ?? row.model_name ?? '',
-          color: Array.isArray(row.colors) ? row.colors.join(', ') : String(row.color ?? row.colour ?? ''),
+          color: topColorParts.join(', '),
+          colorStocks: topColorStocks,
           ram: row.ram ?? '',
           rom: row.rom ?? row.storage ?? '',
           imeiOrSerial: row.imei_or_serial ?? row.imei ?? row.serial ?? '',
@@ -2646,11 +2953,29 @@ export function normalizeStockInvoiceRow(row: Record<string, any>): StockInvoice
 
   const normalized: StockInvoice = {
     id: String(row.id ?? generateUuid()),
-    invoiceNo: String(row.invoice_no ?? row.invoiceNo ?? `PUR-${String(row.id).slice(0, 6)}`),
+    invoiceNo: String(
+      row.invoice_no ??
+        row.invoiceNo ??
+        row.invoice_number ??
+        row.purchase_no ??
+        row.purchaseNo ??
+        row.bill_no ??
+        row.memo_no ??
+        row.order_no ??
+        row.ref_no ??
+        row.reference_no ??
+        row.receipt_no ??
+        row.voucher_no ??
+        `PUR-${String(row.id).slice(0, 6)}`
+    ),
     purchaseDate: toLocalISODate(
       [
         row.purchase_date,
         row.purchaseDate,
+        row.invoice_date,
+        row.bill_date,
+        row.order_date,
+        row.transaction_date,
         row.entry_date,
         row.entryDate,
         row.stock_date,
@@ -2659,9 +2984,33 @@ export function normalizeStockInvoiceRow(row: Record<string, any>): StockInvoice
       ].find((v) => v !== undefined && v !== null && String(v).trim() !== '')
     ),
     createdAt: row.created_at ?? row.createdAt ?? new Date().toISOString(),
-    supplierName: String(row.supplier_name ?? row.supplierName ?? 'Supplier'),
-    supplierPhone: String(row.supplier_phone ?? row.supplierPhone ?? ''),
-    supplierAddress: String(row.supplier_address ?? row.supplierAddress ?? ''),
+    supplierName: String(
+      row.supplier_name ??
+        row.supplierName ??
+        row.supplier ??
+        row.vendor_name ??
+        row.vendor ??
+        row.party_name ??
+        row.dealer_name ??
+        row.company_name ??
+        'Supplier'
+    ),
+    supplierPhone: String(
+      row.supplier_phone ??
+        row.supplierPhone ??
+        row.vendor_phone ??
+        row.party_phone ??
+        row.phone ??
+        ''
+    ),
+    supplierAddress: String(
+      row.supplier_address ??
+        row.supplierAddress ??
+        row.vendor_address ??
+        row.party_address ??
+        row.address ??
+        ''
+    ),
     items,
     subtotal: effectiveSubtotal,
     discount,
@@ -2719,10 +3068,79 @@ const schemaLoadedForProject = new Set<string>();
 const inFlightSchemaMap = new Map<string, Promise<void>>();
 const missingColumnsCache = new Map<string, Set<string>>();
 const missingTablesCache = new Set<string>();
+const MISSING_TABLES_STORAGE_PREFIX = 'hn_missing_tables_v1_';
+const MISSING_TABLES_TTL_MS = 30 * 60 * 1000;
+let activeMissingCacheKey: string | null = null;
 const discoveredConstraintSamplesCache = new Map<string, Map<string, string[]>>();
 const discoveredPaymentStyleCache = new Map<string, 'lower' | 'upper' | 'title'>();
 let resolvedBusinessIdCache: string | null = null;
 let lastAuthenticatedUserId: string | null = null;
+
+function withTimeoutFallback<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallback);
+      }
+    }, ms);
+    promise
+      .then((val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(fallback);
+        }
+      });
+  });
+}
+
+function loadMissingTablesForProject(projectUrl?: string) {
+  const cleanUrl = normalizeSupabaseUrl(projectUrl || '');
+  if (!cleanUrl) return;
+  const key = `${MISSING_TABLES_STORAGE_PREFIX}${cleanUrl}`;
+  if (activeMissingCacheKey === key) return;
+  activeMissingCacheKey = key;
+  try {
+    const raw = window.sessionStorage.getItem(key);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      Array.isArray(parsed.tables) &&
+      typeof parsed.ts === 'number' &&
+      Date.now() - parsed.ts < MISSING_TABLES_TTL_MS
+    ) {
+      parsed.tables.forEach((t: any) => {
+        if (typeof t === 'string' && t.trim()) missingTablesCache.add(t.trim().toLowerCase());
+      });
+    } else {
+      window.sessionStorage.removeItem(key);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function persistMissingTables() {
+  if (!activeMissingCacheKey) return;
+  try {
+    window.sessionStorage.setItem(
+      activeMissingCacheKey,
+      JSON.stringify({ ts: Date.now(), tables: Array.from(missingTablesCache) })
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function isMissingTableError(err: { message?: string; code?: string } | null | undefined): boolean {
   if (!err) return false;
@@ -2737,7 +3155,12 @@ function isMissingTableError(err: { message?: string; code?: string } | null | u
 
 function rememberMissingTable(tableName: string) {
   const clean = String(tableName || '').trim().toLowerCase();
-  if (clean) missingTablesCache.add(clean);
+  if (!clean) return;
+  const prevSize = missingTablesCache.size;
+  missingTablesCache.add(clean);
+  if (missingTablesCache.size !== prevSize) {
+    persistMissingTables();
+  }
 }
 
 function canQueryTable(tableName: string): boolean {
@@ -2770,6 +3193,18 @@ export function clearSupabaseTenantCache() {
   delete resolvedTenantIdsCache.owner_id;
   delete resolvedTenantIdsCache.user_id;
   inFlightFetchMap.clear();
+}
+
+export function clearSupabaseMissingCaches() {
+  missingTablesCache.clear();
+  missingColumnsCache.clear();
+  if (activeMissingCacheKey) {
+    try {
+      window.sessionStorage.removeItem(activeMissingCacheKey);
+    } catch {
+      // ignore storage errors
+    }
+  }
 }
 
 export function setResolvedBusinessId(businessId?: string | null) {
@@ -2818,9 +3253,15 @@ function captureTenantIdsFromRow(row: any, tableName?: string, targetUserId?: st
   if (!row || typeof row !== 'object') return;
   if (targetUserId) {
     const targetLower = String(targetUserId).trim().toLowerCase();
-    const rowOwners = [row.user_id, row.owner_id, row.uid, row.created_by, row.merchant_id].filter(
-      (v) => v !== undefined && v !== null && String(v).trim() !== ''
-    );
+    const rowOwners = [
+      row.user_id,
+      row.owner_id,
+      row.uid,
+      row.created_by,
+      row.merchant_id,
+      row.auth_id,
+      row.auth_user_id,
+    ].filter((v) => v !== undefined && v !== null && String(v).trim() !== '');
     if (rowOwners.length > 0 && !rowOwners.some((v) => String(v).trim().toLowerCase() === targetLower)) {
       return;
     }
@@ -3087,6 +3528,40 @@ function buildCheckConstraintCandidates(
   return candidates;
 }
 
+function isTransientNetworkError(message: string): boolean {
+  const m = String(message || '').toLowerCase();
+  return (
+    m.includes('failed to fetch') ||
+    m.includes('networkerror') ||
+    m.includes('load failed') ||
+    m.includes('fetch failed') ||
+    m.includes('network request failed') ||
+    m.includes('econnreset') ||
+    m.includes('etimedout') ||
+    m.includes('timeout') ||
+    m.includes('aborted')
+  );
+}
+
+function formatSyncErrorMessage(rawMessage: string): string {
+  if (!isTransientNetworkError(rawMessage)) return rawMessage;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return 'ইন্টারনেট সংযোগ বিচ্ছিন্ন। সংযোগ চালু হলে আবার চেষ্টা করুন।';
+  }
+  return 'সার্ভারের সাথে সংযোগে সমস্যা হয়েছে (নেটওয়ার্ক ধীর বা বিচ্ছিন্ন)। একটু পর আবার চেষ্টা করুন।';
+}
+
+function sanitizeRowPayload(payload: Record<string, any>): void {
+  for (const key of Object.keys(payload)) {
+    const val = payload[key];
+    if (val === undefined) {
+      delete payload[key];
+    } else if (typeof val === 'number' && !Number.isFinite(val)) {
+      payload[key] = 0;
+    }
+  }
+}
+
 // Automatically maps aliases, strips unknown columns, injects tenant IDs, & handles NOT-NULL/CHECK/missing qty cols
 export async function smartUpsertRow(
   client: SupabaseClient,
@@ -3174,6 +3649,14 @@ export async function smartUpsertRow(
       if (cols.has('purchase_price') && payload.purchase_price === undefined && firstIt.purchase_price !== undefined) {
         payload.purchase_price = firstIt.purchase_price;
       }
+      const invNoSeed = row.invoice_no ?? row.invoiceNo ?? row.invoice_number ?? row.memo_no ?? row.bill_no;
+      if (invNoSeed) {
+        for (const invCol of ['invoice_no', 'invoice_number', 'memo_no', 'bill_no']) {
+          if (cols.has(invCol) && (payload[invCol] === undefined || payload[invCol] === null || payload[invCol] === '')) {
+            payload[invCol] = invNoSeed;
+          }
+        }
+      }
     }
     if (cols.has('is_active') && colTypes?.get('is_active')?.type === 'boolean' && payload.is_active === undefined) {
       payload.is_active = true;
@@ -3229,9 +3712,18 @@ export async function smartUpsertRow(
     Object.keys(payload).filter((k) => STOCK_QTY_KEYS.includes(k))
   );
   let adaptedPaymentMethod = false;
+  let networkRetries = 0;
+  const maxNetworkRetries = 3;
 
   for (let attempt = 0; attempt < 30; attempt++) {
-    const { error } = await client.from(tableName).upsert(payload);
+    sanitizeRowPayload(payload);
+    let error: { message: string } | null = null;
+    try {
+      const res = await client.from(tableName).upsert(payload);
+      error = res.error;
+    } catch (thrown: any) {
+      error = { message: thrown?.message || String(thrown || 'TypeError: Failed to fetch') };
+    }
     if (!error) {
       if (adaptedPaymentMethod && typeof payload.payment_method === 'string' && payload.payment_method) {
         const val = payload.payment_method;
@@ -3348,43 +3840,61 @@ export async function smartUpsertRow(
           if (uid) resolvedValue = uid;
         }
       } else if (col === 'date') {
-        resolvedValue = payload.sale_date || payload.expense_date || payload.purchase_date || String(payload.created_at || '').slice(0, 10);
-      } else if (col === 'sale_date' && payload.created_at) {
-        resolvedValue = String(payload.created_at).slice(0, 10);
+        resolvedValue =
+          payload.sale_date ?? row.sale_date ?? payload.expense_date ?? row.expense_date ?? payload.purchase_date ?? row.purchase_date ?? String(payload.created_at || row.created_at || '').slice(0, 10);
+      } else if (col === 'sale_date') {
+        resolvedValue = payload.date ?? row.date ?? String(payload.created_at || row.created_at || '').slice(0, 10);
       } else if (col === 'expense_date') {
-        resolvedValue = payload.date || String(payload.created_at || '').slice(0, 10) || new Date().toISOString().slice(0, 10);
-      } else if ((col === 'title' || col === 'expense_name' || col === 'product_name' || col === 'item_name') && (payload.name || payload.product_name || payload.item_name)) {
-        resolvedValue = payload.name || payload.product_name || payload.item_name;
-      } else if (col === 'name' && (payload.title || payload.expense_name || payload.product_name || payload.item_name)) {
-        resolvedValue = payload.title || payload.expense_name || payload.product_name || payload.item_name;
-      } else if (col === 'qty' && payload.quantity !== undefined) {
-        resolvedValue = payload.quantity;
-      } else if (col === 'quantity' && payload.qty !== undefined) {
-        resolvedValue = payload.qty;
-      } else if (col === 'unit_price' && payload.price !== undefined) {
-        resolvedValue = payload.price;
-      } else if (col === 'total_price' && (payload.total ?? payload.subtotal ?? payload.line_total) !== undefined) {
-        resolvedValue = payload.total ?? payload.subtotal ?? payload.line_total;
-      } else if ((col === 'total' || col === 'total_amount') && (payload.grand_total !== undefined || payload.amount !== undefined)) {
-        resolvedValue = payload.grand_total ?? payload.amount;
-      } else if ((col === 'price' || col === 'sell_price' || col === 'selling_price') && (payload.selling_price ?? payload.price ?? payload.sell_price) !== undefined) {
-        resolvedValue = payload.selling_price ?? payload.price ?? payload.sell_price ?? 0;
-      } else if ((col === 'cost' || col === 'buy_price' || col === 'purchase_price') && (payload.purchase_price ?? payload.cost ?? payload.buy_price) !== undefined) {
-        resolvedValue = payload.purchase_price ?? payload.cost ?? payload.buy_price ?? 0;
+        resolvedValue = (payload.date ?? row.date) || String(payload.created_at || row.created_at || '').slice(0, 10) || new Date().toISOString().slice(0, 10);
+      } else if ((col === 'title' || col === 'expense_name' || col === 'product_name' || col === 'item_name') && (payload.name || row.name || payload.product_name || row.product_name || payload.item_name || row.item_name)) {
+        resolvedValue = payload.name || row.name || payload.product_name || row.product_name || payload.item_name || row.item_name;
+      } else if (col === 'name' && (payload.title || row.title || payload.expense_name || row.expense_name || payload.product_name || row.product_name || payload.item_name || row.item_name)) {
+        resolvedValue = payload.title || row.title || payload.expense_name || row.expense_name || payload.product_name || row.product_name || payload.item_name || row.item_name;
+      } else if (col === 'qty' && (payload.quantity ?? row.quantity ?? row.qty) !== undefined) {
+        resolvedValue = payload.quantity ?? row.quantity ?? row.qty;
+      } else if (col === 'quantity' && (payload.qty ?? row.qty ?? row.quantity) !== undefined) {
+        resolvedValue = payload.qty ?? row.qty ?? row.quantity;
+      } else if (col === 'unit_price' && (payload.price ?? row.price ?? row.unit_price) !== undefined) {
+        resolvedValue = payload.price ?? row.price ?? row.unit_price;
+      } else if (col === 'total_price' && (payload.total ?? row.total ?? payload.subtotal ?? row.subtotal ?? payload.line_total ?? row.line_total) !== undefined) {
+        resolvedValue = payload.total ?? row.total ?? payload.subtotal ?? row.subtotal ?? payload.line_total ?? row.line_total;
+      } else if ((col === 'total' || col === 'total_amount' || col === 'grand_total') && (payload.grand_total ?? row.grand_total ?? payload.total_amount ?? row.total_amount ?? payload.total ?? row.total ?? payload.amount ?? row.amount) !== undefined) {
+        resolvedValue = payload.grand_total ?? row.grand_total ?? payload.total_amount ?? row.total_amount ?? payload.total ?? row.total ?? payload.amount ?? row.amount;
+      } else if ((col === 'paid' || col === 'paid_amount') && (payload.paid_amount ?? row.paid_amount ?? payload.paid ?? row.paid) !== undefined) {
+        resolvedValue = payload.paid_amount ?? row.paid_amount ?? payload.paid ?? row.paid;
+      } else if ((col === 'due' || col === 'due_amount') && (payload.due_amount ?? row.due_amount ?? payload.due ?? row.due) !== undefined) {
+        resolvedValue = payload.due_amount ?? row.due_amount ?? payload.due ?? row.due;
+      } else if ((col === 'price' || col === 'sell_price' || col === 'selling_price') && (payload.selling_price ?? row.selling_price ?? payload.price ?? row.price ?? payload.sell_price ?? row.sell_price) !== undefined) {
+        resolvedValue = payload.selling_price ?? row.selling_price ?? payload.price ?? row.price ?? payload.sell_price ?? row.sell_price ?? 0;
+      } else if ((col === 'cost' || col === 'buy_price' || col === 'purchase_price') && (payload.purchase_price ?? row.purchase_price ?? payload.cost ?? row.cost ?? payload.buy_price ?? row.buy_price) !== undefined) {
+        resolvedValue = payload.purchase_price ?? row.purchase_price ?? payload.cost ?? row.cost ?? payload.buy_price ?? row.buy_price ?? 0;
       } else if (STOCK_QTY_KEYS.includes(col) && intendedQty !== null) {
         resolvedValue = intendedQty;
-      } else if (col === 'invoice_number' && payload.invoice_no) {
-        resolvedValue = payload.invoice_no;
-      } else if (col === 'payment_type' && payload.payment_method) {
-        resolvedValue = payload.payment_method;
+      } else if (col === 'invoice_number' || col === 'invoice_no' || col === 'memo_no' || col === 'bill_no') {
+        resolvedValue =
+          payload.invoice_no ??
+          row.invoice_no ??
+          row.invoiceNo ??
+          payload.invoice_number ??
+          row.invoice_number ??
+          payload.memo_no ??
+          row.memo_no ??
+          payload.bill_no ??
+          row.bill_no ??
+          `HN-${new Date().toISOString().slice(2, 10).replace(/-/g, '')}-${String(row.id || '').slice(0, 5).toUpperCase() || Math.random().toString(16).slice(2, 7).toUpperCase()}`;
+      } else if (col === 'payment_type') {
+        resolvedValue = payload.payment_method ?? row.payment_method ?? 'CASH';
       } else if (col === 'payment_method') {
-        resolvedValue = 'cash';
+        resolvedValue = payload.payment_type ?? row.payment_type ?? 'cash';
       } else if (col === 'category') {
         resolvedValue = 'other';
       }
 
       if (resolvedValue !== undefined && resolvedValue !== null && payload[col] !== resolvedValue) {
         payload[col] = resolvedValue;
+        // Also ensure we cache this discovered valid column so it won't be dropped on later calls
+        let tblCols = discoveredColumnsCache.get(tableName);
+        if (tblCols && tblCols.size > 0) tblCols.add(col);
         continue;
       }
     }
@@ -3453,6 +3963,16 @@ export async function smartUpsertRow(
       if (fixed) continue;
     }
 
+    if (isTransientNetworkError(error.message)) {
+      if (networkRetries < maxNetworkRetries) {
+        const delayMs = 350 * Math.pow(2, networkRetries);
+        networkRetries += 1;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      return { error: { message: formatSyncErrorMessage(error.message) } };
+    }
+
     return { error: { message: error.message } };
   }
   return { error: { message: `Could not sync row to ${tableName}` } };
@@ -3512,12 +4032,21 @@ export async function fastUpdateStockQty(
     Object.keys(payload).filter((k) => STOCK_QTY_KEYS.includes(k))
   );
 
+  let networkRetries = 0;
+  const maxNetworkRetries = 3;
+
   for (let attempt = 0; attempt < 15; attempt++) {
-    let query = client.from(tableName).update(payload).eq('id', id);
-    if (ownerUserId && isUuid(ownerUserId) && (!cols || cols.has('user_id'))) {
-      query = query.eq('user_id', ownerUserId);
+    sanitizeRowPayload(payload);
+    let res: { error: { message: string } | null };
+    try {
+      let query = client.from(tableName).update(payload).eq('id', id);
+      if (ownerUserId && isUuid(ownerUserId) && (!cols || cols.has('user_id'))) {
+        query = query.eq('user_id', ownerUserId);
+      }
+      res = await query;
+    } catch (thrown: any) {
+      res = { error: { message: thrown?.message || String(thrown || 'TypeError: Failed to fetch') } };
     }
-    const res = await query;
     if (!res.error) {
       // Cache whichever quantity column succeeded
       const activeQtyCol = Object.keys(payload).find((k) => STOCK_QTY_KEYS.includes(k));
@@ -3570,6 +4099,16 @@ export async function fastUpdateStockQty(
       continue;
     }
 
+    if (isTransientNetworkError(res.error.message)) {
+      if (networkRetries < maxNetworkRetries) {
+        const delayMs = 350 * Math.pow(2, networkRetries);
+        networkRetries += 1;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      return { error: { message: formatSyncErrorMessage(res.error.message) } };
+    }
+
     return { error: { message: res.error.message } };
   }
 
@@ -3592,17 +4131,31 @@ export async function smartDeleteProduct(
     ownerUserId && isUuid(ownerUserId) && (!colsForScope || colsForScope.has('user_id'))
   );
 
-  // 1. Try direct delete first (scoped by user_id when available + RLS)
-  let delQuery = client.from(tableName).delete().eq('id', id);
-  if (shouldScopeUid && ownerUserId) {
-    delQuery = delQuery.eq('user_id', ownerUserId);
+  // 1. Try direct delete first (scoped by user_id when available + RLS) with transient network retry
+  let firstDel: { error: { message: string; code?: string } | null } = { error: null };
+  for (let retry = 0; retry < 3; retry++) {
+    try {
+      let delQuery = client.from(tableName).delete().eq('id', id);
+      if (shouldScopeUid && ownerUserId) {
+        delQuery = delQuery.eq('user_id', ownerUserId);
+      }
+      firstDel = await delQuery;
+    } catch (thrown: any) {
+      firstDel = { error: { message: thrown?.message || String(thrown || 'TypeError: Failed to fetch') } };
+    }
+    if (!firstDel.error || !isTransientNetworkError(firstDel.error.message)) break;
+    if (retry < 2) {
+      await new Promise((resolve) => setTimeout(resolve, 350 * Math.pow(2, retry)));
+    }
   }
-  const firstDel = await delQuery;
   if (!firstDel.error) {
     return { error: null, mode: 'deleted' };
   }
 
   const errMsg = firstDel.error.message || '';
+  if (isTransientNetworkError(errMsg)) {
+    return { error: { message: formatSyncErrorMessage(errMsg) } };
+  }
   const isFkError =
     errMsg.toLowerCase().includes('violates foreign key constraint') ||
     (firstDel.error as any).code === '23503';
@@ -3711,9 +4264,13 @@ async function safeQueryScopedRows(
   filters: Array<{ col: string; val: string }>,
   limit = 5
 ): Promise<any[]> {
+  if (!tableName || missingTablesCache.has(tableName.trim().toLowerCase())) {
+    return [];
+  }
   const cols = discoveredColumnsCache.get(tableName);
+  const missingSet = missingColumnsCache.get(tableName);
   let activeFilters = filters.filter(
-    (f) => f.val && (!cols || cols.size === 0 || cols.has(f.col))
+    (f) => f.val && !missingSet?.has(f.col) && (!cols || cols.size === 0 || cols.has(f.col))
   );
   if (activeFilters.length === 0) return [];
 
@@ -3728,6 +4285,7 @@ async function safeQueryScopedRows(
 
   // Try combined .or(...) first, stripping any missing column reported by PostgREST
   let remaining = [...activeFilters];
+  let hadTypeMismatch = false;
   while (remaining.length > 0) {
     let q = client.from(tableName).select('*');
     if (remaining.length === 1) {
@@ -3738,13 +4296,57 @@ async function safeQueryScopedRows(
     const res = await q.limit(limit);
     if (!res.error) return res.data || [];
 
+    if (isMissingTableError(res.error)) {
+      rememberMissingTable(tableName);
+      return [];
+    }
+
     const missingCol = extractMissingColumnFromError(res.error.message || '');
     if (missingCol) {
       rememberMissingColumn(tableName, missingCol);
       remaining = remaining.filter((f) => f.col.toLowerCase() !== missingCol.toLowerCase());
       continue;
     }
+
+    const errLow = (res.error.message || '').toLowerCase();
+    if (
+      remaining.length > 1 &&
+      (errLow.includes('invalid input syntax') ||
+        errLow.includes('operator does not exist') ||
+        errLow.includes('uuid'))
+    ) {
+      hadTypeMismatch = true;
+      break;
+    }
     break;
+  }
+
+  // Fallback: if a combined .or(...) failed (e.g. `id` is bigint while `user_id`/`owner_id` is uuid),
+  // probe each remaining column individually in parallel so one mismatched column never hides the row.
+  if (hadTypeMismatch && remaining.length > 1) {
+    const singleResults = await Promise.all(
+      remaining.map(async (f) => {
+        const res = await client.from(tableName).select('*').eq(f.col, f.val).limit(limit);
+        if (res.error) {
+          if (isMissingTableError(res.error)) rememberMissingTable(tableName);
+          const mc = extractMissingColumnFromError(res.error.message || '');
+          if (mc) rememberMissingColumn(tableName, mc);
+          return [] as any[];
+        }
+        return res.data || [];
+      })
+    );
+    const merged: any[] = [];
+    const seenIds = new Set<string>();
+    for (const list of singleResults) {
+      for (const row of list) {
+        const rid = row?.id !== undefined && row?.id !== null ? String(row.id) : '';
+        if (rid && seenIds.has(rid)) continue;
+        if (rid) seenIds.add(rid);
+        merged.push(row);
+      }
+    }
+    return merged.slice(0, limit);
   }
 
   return [];
@@ -3755,7 +4357,9 @@ async function safeSelectAll(
   tableName: string,
   ownerUserId?: string | null,
   businessId?: string | null,
-  allowUnscopedForLogin = false
+  allowUnscopedForLogin = false,
+  timeoutMs = 15000,
+  firstPageSize = 1000
 ) {
   const cols = discoveredColumnsCache.get(tableName);
   const missingSet = missingColumnsCache.get(tableName);
@@ -3791,6 +4395,12 @@ async function safeSelectAll(
     if (canUseCol('merchant_id') && cols?.has('merchant_id')) {
       tenantCandidates.push({ col: 'merchant_id', val: uid });
     }
+    if (canUseCol('auth_id') && cols?.has('auth_id')) {
+      tenantCandidates.push({ col: 'auth_id', val: uid });
+    }
+    if (canUseCol('auth_user_id') && cols?.has('auth_user_id')) {
+      tenantCandidates.push({ col: 'auth_user_id', val: uid });
+    }
     if (canUseCol('business_id') && businessId && isUuid(businessId)) {
       tenantCandidates.push({ col: 'business_id', val: businessId.trim() });
     }
@@ -3808,92 +4418,323 @@ async function safeSelectAll(
 
   // Deduplicate filter clauses
   const seen = new Set<string>();
-  let activeFilters = tenantCandidates.filter((f) => {
+  const allTenantFilters = tenantCandidates.filter((f) => {
     const key = `${f.col}=${f.val}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
   });
 
-  if (!allowUnscopedForLogin && activeFilters.length === 0) {
+  if (!allowUnscopedForLogin && allTenantFilters.length === 0) {
     return { data: [] as any[], error: null };
   }
 
-  const runAttempt = async (filters: Array<{ col: string; val: string }>, withOrder: boolean) => {
+  // Prefer single-column indexed `user_id` (or primary owner column) FIRST instead of multi-column `.or(...)`,
+  // because Postgres OR across unindexed columns defeats B-tree indexes and causes statement timeouts.
+  const primaryFilter =
+    allTenantFilters.find((f) => f.col === 'user_id') ||
+    allTenantFilters.find((f) => f.col === 'owner_id') ||
+    allTenantFilters[0];
+  let activeFilters: Array<{ col: string; val: string }> =
+    !allowUnscopedForLogin && allTenantFilters.length > 1 && primaryFilter
+      ? [primaryFilter]
+      : allTenantFilters;
+  const deferredTenantFilters: Array<{ col: string; val: string }> =
+    !allowUnscopedForLogin && allTenantFilters.length > 1 && primaryFilter
+      ? allTenantFilters.filter((f) => f !== primaryFilter)
+      : [];
+
+  const runAttempt = async (
+    filters: Array<{ col: string; val: string }>,
+    withOrder: boolean,
+    fromIdx = 0,
+    toIdx = 999,
+    reqTimeoutMs = timeoutMs
+  ): Promise<{ data: any[] | null; error: any }> => {
     if (!allowUnscopedForLogin && filters.length === 0) {
       return { data: [] as any[], error: null };
     }
-    let q = client.from(tableName).select('*');
-    if (filters.length === 1) {
-      q = q.eq(filters[0].col, filters[0].val);
-    } else if (filters.length > 1) {
-      q = q.or(filters.map((f) => `${f.col}.eq.${f.val}`).join(','));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), reqTimeoutMs);
+    try {
+      let q = client.from(tableName).select('*');
+      if (filters.length === 1) {
+        q = q.eq(filters[0].col, filters[0].val);
+      } else if (filters.length > 1) {
+        q = q.or(filters.map((f) => `${f.col}.eq.${f.val}`).join(','));
+      }
+      if (withOrder) {
+        q = q.order('created_at', { ascending: false });
+      }
+      const res = await q.range(fromIdx, toIdx).abortSignal(controller.signal);
+      if (res.error && controller.signal.aborted) {
+        return { data: [] as any[], error: { message: 'timeout', code: 'TIMEOUT' } };
+      }
+      return res;
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (controller.signal.aborted || /abort|timeout/i.test(msg)) {
+        return { data: [] as any[], error: { message: 'timeout', code: 'TIMEOUT' } };
+      }
+      return { data: [] as any[], error: { message: msg || 'TypeError: Failed to fetch' } };
+    } finally {
+      clearTimeout(timer);
     }
-    if (withOrder) {
-      q = q.order('created_at', { ascending: false });
-    }
-    return q.range(0, 4999);
   };
 
-  let withOrder = true;
-  let retriedNetwork = false;
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const res = await runAttempt(activeFilters, withOrder);
-    if (!res.error) return res;
-
-    if (isMissingTableError(res.error)) {
-      rememberMissingTable(tableName);
-      return res;
+  const fetchRemainingPages = async (
+    filters: Array<{ col: string; val: string }>,
+    withOrder: boolean,
+    firstPage: any[],
+    pageSize = firstPageSize
+  ): Promise<any[]> => {
+    if (firstPage.length < pageSize) return firstPage;
+    const all = [...firstPage];
+    const maxPages = Math.max(2, Math.ceil(5000 / pageSize));
+    for (let page = 1; page < maxPages; page++) {
+      const start = page * pageSize;
+      const nextRes = await runAttempt(filters, withOrder, start, start + pageSize - 1, 10000);
+      if (nextRes.error || !nextRes.data || nextRes.data.length === 0) break;
+      all.push(...nextRes.data);
+      if (nextRes.data.length < pageSize) break;
     }
+    return all;
+  };
 
-    const msg = (res.error.message || '').toLowerCase();
-    // Retry once on transient network/socket failure ("TypeError: Failed to fetch")
-    if (!retriedNetwork && (msg.includes('failed to fetch') || msg.includes('networkerror') || msg.includes('load failed'))) {
-      retriedNetwork = true;
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      continue;
-    }
-    if (withOrder && msg.includes('created_at')) {
-      withOrder = false;
-      continue;
-    }
+    const mergeUniqueRows = (baseRows: any[], extraRows: any[]): any[] => {
+      if (!extraRows || extraRows.length === 0) return baseRows;
+      if (!baseRows || baseRows.length === 0) return extraRows;
+      const merged: any[] = [];
+      const seenIds = new Set<string>();
+      for (const row of baseRows) {
+        const rid = row?.id !== undefined && row?.id !== null ? String(row.id) : '';
+        if (rid) {
+          if (seenIds.has(rid)) continue;
+          seenIds.add(rid);
+        }
+        merged.push(row);
+      }
+      for (const row of extraRows) {
+        const rid = row?.id !== undefined && row?.id !== null ? String(row.id) : '';
+        if (rid) {
+          if (seenIds.has(rid)) continue;
+          seenIds.add(rid);
+        }
+        merged.push(row);
+      }
+      return merged;
+    };
 
-    const missingCol = extractMissingColumnFromError(res.error.message || '');
-    if (missingCol) {
-      rememberMissingColumn(tableName, missingCol);
-      const nextFilters = activeFilters.filter(
-        (f) => f.col.toLowerCase() !== missingCol.toLowerCase()
+    const buildFallbackTenantCandidates = (
+      excludeKeys: Set<string>,
+      knownCols?: Set<string>
+    ) => {
+      const out: Array<{ col: string; val: string }> = [];
+      if (!ownerUserId || !isUuid(ownerUserId)) return out;
+      const uid = ownerUserId.trim();
+      const colSet = knownCols && knownCols.size > 0 ? knownCols : cols;
+      const pushIf = (col: string, val?: string | null) => {
+        if (!val || !isUuid(val)) return;
+        const cleanVal = val.trim();
+        const k = `${col}=${cleanVal}`;
+        if (excludeKeys.has(k) || missingColumnsCache.get(tableName)?.has(col)) return;
+        if (colSet && colSet.size > 0 && !colSet.has(col)) return;
+        excludeKeys.add(k);
+        out.push({ col, val: cleanVal });
+      };
+      // Prioritize verified tenant IDs (business_id, shop_id, store_id) and deferred candidates first
+      if (businessId && isUuid(businessId)) pushIf('business_id', businessId);
+      if (resolvedTenantIdsCache.shop_id && isUuid(resolvedTenantIdsCache.shop_id)) {
+        pushIf('shop_id', resolvedTenantIdsCache.shop_id);
+      } else if (businessId && isUuid(businessId)) {
+        pushIf('shop_id', businessId);
+      }
+      if (resolvedTenantIdsCache.store_id && isUuid(resolvedTenantIdsCache.store_id)) {
+        pushIf('store_id', resolvedTenantIdsCache.store_id);
+      }
+      for (const df of deferredTenantFilters) {
+        pushIf(df.col, df.val);
+      }
+      [
+        'owner_id',
+        'created_by',
+        'uid',
+        'merchant_id',
+        'auth_id',
+        'auth_user_id',
+        'profile_id',
+        'account_id',
+        'seller_id',
+      ].forEach((c) => pushIf(c, uid));
+      return out;
+    };
+
+    const probeAlternateStrictColumns = async (
+      triedFilters: Array<{ col: string; val: string }>,
+      knownCols?: Set<string>
+    ) => {
+      const exclude = new Set(triedFilters.map((f) => `${f.col}=${f.val}`));
+      const extras = buildFallbackTenantCandidates(exclude, knownCols).slice(0, 6);
+      if (extras.length === 0) return null;
+      // Fast lightweight limit(1) probe per single indexed column (never uses slow OR scans)
+      const matchedFilters = await withTimeoutFallback(
+        Promise.all(
+          extras.map(async (f) => {
+            const probeRes = await runAttempt([f], false, 0, 0, 3500);
+            if (probeRes.error) {
+              if (isMissingTableError(probeRes.error)) rememberMissingTable(tableName);
+              const mc = extractMissingColumnFromError(probeRes.error.message || '');
+              if (mc) rememberMissingColumn(tableName, mc);
+              return null;
+            }
+            return probeRes.data && probeRes.data.length > 0 ? f : null;
+          })
+        ),
+        4000,
+        [] as Array<{ col: string; val: string } | null>
       );
-      if (nextFilters.length !== activeFilters.length) {
-        activeFilters = nextFilters;
-        if (!allowUnscopedForLogin && activeFilters.length === 0) {
-          // If the table lacked `user_id` (e.g., OpenAPI hidden mobile table using `owner_id`/`created_by`),
-          // fall back to checking alternate strict owner UUID columns before giving up.
-          if (ownerUserId && isUuid(ownerUserId)) {
-            const uid = ownerUserId.trim();
-            const fallbackOwnerCols = ['owner_id', 'created_by', 'uid', 'merchant_id'].filter(
-              (c) => !missingColumnsCache.get(tableName)?.has(c)
+      const winners = matchedFilters.filter((x): x is { col: string; val: string } => Boolean(x));
+      if (winners.length === 0) return null;
+      const found = await Promise.all(
+        winners.map((f) => runAttempt([f], false, 0, Math.max(1, firstPageSize) - 1, 10000))
+      );
+      let merged: any[] = [];
+      for (let wi = 0; wi < found.length; wi++) {
+        const batch = found[wi];
+        if (batch.error || !batch.data) continue;
+        const rows = await fetchRemainingPages([winners[wi]], false, batch.data, firstPageSize);
+        merged = mergeUniqueRows(merged, rows);
+      }
+      return merged.length > 0 ? { data: merged, error: null } : null;
+    };
+
+    // Client-side code sorts all fetched tables; skipping server-side ORDER BY avoids slow unindexed
+    // sorts on large tables (e.g. products with images) and extra failed round-trips when created_at is absent.
+    let withOrder = false;
+    let retriedNetwork = false;
+    const firstEndIdx = Math.max(1, firstPageSize) - 1;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const res = await runAttempt(activeFilters, withOrder, 0, firstEndIdx, timeoutMs);
+      if (!res.error) {
+        const firstRows = res.data || [];
+        let effectiveCols = cols;
+        if (firstRows.length > 0 && firstRows[0] && typeof firstRows[0] === 'object') {
+          const learned = new Set(Object.keys(firstRows[0]));
+          const cached = discoveredColumnsCache.get(tableName);
+          if (!cached || cached.size === 0) {
+            discoveredColumnsCache.set(tableName, learned);
+            effectiveCols = learned;
+          } else {
+            learned.forEach((k) => cached.add(k));
+            effectiveCols = cached;
+          }
+        }
+        const primaryRows =
+          firstRows.length >= firstPageSize
+            ? await fetchRemainingPages(activeFilters, withOrder, firstRows, firstPageSize)
+            : firstRows;
+
+        // ALWAYS merge rows from alternate strict owner/tenant columns (business_id, shop_id,
+        // store_id, owner_id, created_by, etc.) — even when user_id already returned >= 1 row —
+        // so mobile-app rows keyed by business_id/shop_id are never hidden.
+        if (!allowUnscopedForLogin) {
+          const excludeKeys = new Set(activeFilters.map((f) => `${f.col}=${f.val}`));
+          const hasAlternateCandidates =
+            buildFallbackTenantCandidates(excludeKeys, effectiveCols).length > 0;
+          if (hasAlternateCandidates) {
+            const altFound = await withTimeoutFallback(
+              probeAlternateStrictColumns(activeFilters, effectiveCols),
+              Math.min(Math.max(timeoutMs, 5000), 12000),
+              null
             );
-            for (const fCol of fallbackOwnerCols) {
-              const fbRes = await runAttempt([{ col: fCol, val: uid }], false);
-              if (!fbRes.error) return fbRes;
-              const fbMiss = extractMissingColumnFromError(fbRes.error.message || '');
-              if (fbMiss) rememberMissingColumn(tableName, fbMiss);
+            if (altFound && altFound.data && altFound.data.length > 0) {
+              return { data: mergeUniqueRows(primaryRows, altFound.data), error: null };
             }
           }
-          return { data: [] as any[], error: null };
         }
+        return { data: primaryRows, error: null };
+      }
+
+      if (res.error.code === 'TIMEOUT') {
+        return res;
+      }
+
+      if (isMissingTableError(res.error)) {
+        rememberMissingTable(tableName);
+        return res;
+      }
+
+      const msg = (res.error.message || '').toLowerCase();
+      // Retry once on transient network/socket failure ("TypeError: Failed to fetch")
+      if (!retriedNetwork && (msg.includes('failed to fetch') || msg.includes('networkerror') || msg.includes('load failed'))) {
+        retriedNetwork = true;
+        await new Promise((resolve) => setTimeout(resolve, 250));
         continue;
       }
-      // If table has none of the filtered ownership columns, stop guessing
+      if (withOrder && (msg.includes('created_at') || res.error.code === '42703')) {
+        withOrder = false;
+        continue;
+      }
+
+      const missingCol = extractMissingColumnFromError(res.error.message || '');
+      if (missingCol) {
+        rememberMissingColumn(tableName, missingCol);
+        const nextFilters = activeFilters.filter(
+          (f) => f.col.toLowerCase() !== missingCol.toLowerCase()
+        );
+        if (nextFilters.length !== activeFilters.length) {
+          activeFilters = nextFilters;
+          if (!allowUnscopedForLogin && activeFilters.length === 0) {
+            const fbFound = await probeAlternateStrictColumns([]);
+            if (fbFound) return fbFound;
+            return { data: [] as any[], error: null };
+          }
+          continue;
+        }
+        return res;
+      }
+
+      // If a combined .or(...) hit a column type mismatch, probe each filter individually
+      if (
+        !allowUnscopedForLogin &&
+        activeFilters.length > 1 &&
+        (msg.includes('invalid input syntax') || msg.includes('operator does not exist'))
+      ) {
+        const singleRes = await Promise.all(
+          activeFilters.map(async (f) => {
+            const r = await runAttempt([f], false);
+            if (r.error) {
+              const mc = extractMissingColumnFromError(r.error.message || '');
+              if (mc) rememberMissingColumn(tableName, mc);
+              return null;
+            }
+            return r.data && r.data.length > 0 ? r : null;
+          })
+        );
+        const found = singleRes.filter((x): x is { data: any[]; error: null } => Boolean(x));
+        if (found.length > 0) {
+          const merged: any[] = [];
+          const seenIds = new Set<string>();
+          for (const batch of found) {
+            for (const row of batch.data) {
+              const rid = row?.id !== undefined && row?.id !== null ? String(row.id) : '';
+              if (rid && seenIds.has(rid)) continue;
+              if (rid) seenIds.add(rid);
+              merged.push(row);
+            }
+          }
+          return { data: merged, error: null };
+        }
+        const altFound = await probeAlternateStrictColumns(activeFilters);
+        if (altFound) return altFound;
+        return { data: [] as any[], error: null };
+      }
+
       return res;
     }
 
-    return res;
+    return await runAttempt(activeFilters, false);
   }
-
-  return await runAttempt(activeFilters, false);
-}
 
 export function normalizePhoneVariants(rawPhone: string): string[] {
   const ascii = toAsciiDigits(rawPhone);
@@ -4112,22 +4953,17 @@ export async function hydrateProfileAfterAuth(
     ? String(meta.business_id).trim()
     : undefined;
 
-  // Query dedicated shop/business tables BEFORE user/profile tables so real shop name & logo take priority
+  // Query only core shop/business/profile tables that are not cached missing (avoids 70+ dead login calls)
   const rawLookupTables = Array.from(
     new Set([
       mapping.shopSettings,
       'shop_settings',
       'businesses',
-      'business',
       'shops',
-      'stores',
-      'settings',
       'profiles',
-      'user_profiles',
       'users',
-      'owners',
     ])
-  ).filter((t) => Boolean(t) && (discoveredTablesListCache.size === 0 || discoveredTablesListCache.has(t)));
+  ).filter((t) => Boolean(t) && canQueryTable(t));
 
   const profileRows = await Promise.all(
     rawLookupTables.map(async (tbl) => {
@@ -4193,10 +5029,8 @@ export async function hydrateProfileAfterAuth(
     }
   }
 
-  if (!businessId) {
-    const resolved = await resolveBusinessIdFromClient(client, user.id);
-    if (resolved) businessId = resolved;
-  }
+  // Note: avoid blocking login with resolveBusinessIdFromClient's 40+ speculative probes;
+  // fetchAllSupabaseData scans all 7 primary owned tables immediately and captures business_id.
 
   const finalShopName = shopName && !isPlaceholderShopLabel(shopName) ? shopName : '';
   const finalShopPhone = shopPhone || ownerPhone;
@@ -4227,6 +5061,8 @@ export interface LoginDiagnostics {
   readableUserTables: string[];
   phoneAuthEnabled?: boolean;
   hasLookupRpc: boolean;
+  rpcError?: string;
+  rpcRowCount?: number;
 }
 
 export async function loginWithSupabase(
@@ -4273,187 +5109,190 @@ export async function loginWithSupabase(
   let wrongPasswordForFoundAccount = false;
   let matchedTableName = '';
 
-  // Run schema inspection, salesman RPC, and phone lookup RPC IN PARALLEL for instant login
+  const isMissingRpcError = (err: any) => {
+    if (!err) return false;
+    const msg = String(err.message || '').toLowerCase();
+    const code = String(err.code || '').toUpperCase();
+    return (
+      code === 'PGRST202' ||
+      code === '42883' ||
+      msg.includes('could not find the function') ||
+      msg.includes('does not exist')
+    );
+  };
+
+  // Wave 1: Run schema check (only if not yet loaded), salesman RPC, phone lookup RPC,
+  // AND direct Supabase Phone Auth IN PARALLEL for instant 1-roundtrip login.
   const lookupPhone = local11 || identifier;
+  const schemaSig = `${normalizeSupabaseUrl(config.projectUrl)}::${normalizeSupabaseKey(config.publishableKey)}`;
+  const shouldInspect = !schemaLoadedForProject.has(schemaSig);
   let discoveredTables: DiscoveredTable[] = [];
   let discoveredRpcs: string[] = [];
   let phoneAuthEnabled: boolean | undefined;
 
-  const [inspectSettled, smRpcSettled, phoneRpcSettled] = await Promise.allSettled([
-    Promise.race([
-      inspectSupabaseSchema(config.projectUrl, config.publishableKey),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
-    ]),
-    m.salesmen?.toLowerCase() !== 'users'
-      ? client.rpc('hisabnexa_salesman_login', {
-          p_phone: lookupPhone,
-          p_password: password,
-        })
+  const phoneAuthVariants = variants.slice(0, 2);
+
+  const [inspectSettled, smRpcSettled, phoneRpcSettled, directPhoneSettled] = await Promise.all([
+    shouldInspect
+      ? Promise.race([
+          inspectSupabaseSchema(config.projectUrl, config.publishableKey),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 1800)),
+        ])
       : Promise.resolve(null),
-    client.rpc('hisabnexa_phone_login_lookup', {
-      p_phone: lookupPhone,
-    }),
+    m.salesmen?.toLowerCase() !== 'users'
+      ? Promise.resolve(
+          client.rpc('hisabnexa_salesman_login', {
+            p_phone: lookupPhone,
+            p_password: password,
+          })
+        ).catch((err) => ({ data: null, error: err }))
+      : Promise.resolve(null),
+    Promise.resolve(
+      client.rpc('hisabnexa_phone_login_lookup', {
+        p_phone: lookupPhone,
+      })
+    ).catch((err) => ({ data: null, error: err })),
+    Promise.allSettled(
+      phoneAuthVariants.map((pv) => client.auth.signInWithPassword({ phone: pv, password }))
+    ),
   ]);
 
-  if (inspectSettled.status === 'fulfilled' && inspectSettled.value?.ok) {
-    discoveredTables = inspectSettled.value.tables;
-    discoveredRpcs = inspectSettled.value.rpcs;
-    phoneAuthEnabled = inspectSettled.value.phoneAuthEnabled;
+  if (inspectSettled && inspectSettled.ok) {
+    discoveredTables = inspectSettled.tables;
+    discoveredRpcs = inspectSettled.rpcs;
+    phoneAuthEnabled = inspectSettled.phoneAuthEnabled;
   }
-  const hasLookupRpc =
-    discoveredRpcs.includes('hisabnexa_phone_login_lookup') ||
-    (phoneRpcSettled.status === 'fulfilled' &&
-      phoneRpcSettled.value &&
-      !phoneRpcSettled.value.error);
 
-  // 1a. Check Salesman Login RPC result immediately
-  if (smRpcSettled.status === 'fulfilled' && smRpcSettled.value) {
-    const smRpc = smRpcSettled.value;
-    if (!smRpc.error && Array.isArray(smRpc.data) && smRpc.data.length > 0) {
-      const r = smRpc.data[0];
-      const normalized = normalizeSalesmanRow(r);
-      if (!normalized.active) {
-        return { ok: false, error: 'এই সেলসম্যান অ্যাকাউন্টটি ব্লক করা হয়েছে।' };
-      }
-      return {
-        ok: true,
-        session: {
-          role: 'salesman',
-          salesmanId: normalized.id,
-          userId: r.user_id || undefined,
-          businessId: r.business_id || undefined,
-          displayName: normalized.name,
-          phone: normalized.phone || identifier,
-          permissions: normalized.permissions,
-        },
-      };
+  // 1a. Check direct Supabase Phone Auth result immediately (0 extra roundtrips!)
+  for (const att of directPhoneSettled) {
+    if (att.status === 'fulfilled' && !att.value.error && att.value.data?.user) {
+      const hydrated = await hydrateProfileAfterAuth(client, att.value.data.user, m, identifier);
+      return { ok: true, ...hydrated };
     }
   }
 
-  // 1b. Check Owner Phone Lookup RPC result immediately (1 roundtrip login!)
-  let phoneRpcRes = phoneRpcSettled.status === 'fulfilled' ? phoneRpcSettled.value : null;
+  // 1b. Check Salesman Login RPC result immediately
+  if (smRpcSettled && !smRpcSettled.error && Array.isArray(smRpcSettled.data) && smRpcSettled.data.length > 0) {
+    const r = smRpcSettled.data[0];
+    const normalized = normalizeSalesmanRow(r);
+    if (!normalized.active) {
+      return { ok: false, error: 'এই সেলসম্যান অ্যাকাউন্টটি ব্লক করা হয়েছে।' };
+    }
+    return {
+      ok: true,
+      session: {
+        role: 'salesman',
+        salesmanId: normalized.id,
+        userId: r.user_id || undefined,
+        businessId: r.business_id || undefined,
+        displayName: normalized.name,
+        phone: normalized.phone || identifier,
+        permissions: normalized.permissions,
+      },
+    };
+  }
+
+  // 1c. Check Owner Phone Lookup RPC result immediately (1 roundtrip login!)
+  let phoneRpcRes: any = phoneRpcSettled;
+  const phoneRpcErrMsg = String(phoneRpcRes?.error?.message || '').toLowerCase();
   if (
     phoneRpcRes?.error &&
-    phoneRpcRes.error.message.toLowerCase().includes('could not find the function')
+    (phoneRpcErrMsg.includes('failed to fetch') ||
+      phoneRpcErrMsg.includes('networkerror') ||
+      phoneRpcErrMsg.includes('load failed'))
   ) {
-    const retryPhoneParam = await client.rpc('hisabnexa_phone_login_lookup', {
-      phone: lookupPhone,
-    });
-    if (!retryPhoneParam.error) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    phoneRpcRes = await Promise.resolve(
+      client.rpc('hisabnexa_phone_login_lookup', { p_phone: lookupPhone })
+    ).catch((err) => ({ data: null, error: err }));
+  }
+  if (phoneRpcRes?.error && isMissingRpcError(phoneRpcRes.error)) {
+    const retryPhoneParam = await Promise.resolve(
+      client.rpc('hisabnexa_phone_login_lookup', { phone: lookupPhone })
+    ).catch((err) => ({ data: null, error: err }));
+    if (!isMissingRpcError(retryPhoneParam.error)) {
       phoneRpcRes = retryPhoneParam;
     }
   }
 
+  const hasLookupRpc =
+    discoveredRpcs.includes('hisabnexa_phone_login_lookup') ||
+    (phoneRpcRes != null && !isMissingRpcError(phoneRpcRes.error));
+  const rpcError = phoneRpcRes?.error?.message ? String(phoneRpcRes.error.message) : undefined;
+  const rpcRowCount =
+    phoneRpcRes && !phoneRpcRes.error
+      ? Array.isArray(phoneRpcRes.data)
+        ? phoneRpcRes.data.length
+        : phoneRpcRes.data
+        ? 1
+        : 0
+      : undefined;
+
   if (phoneRpcRes && !phoneRpcRes.error && phoneRpcRes.data) {
     const row = Array.isArray(phoneRpcRes.data) ? phoneRpcRes.data[0] : phoneRpcRes.data;
-    if (row && typeof row === 'object') {
-      const foundEmail = extractRowEmail(row);
-      if (foundEmail) {
-        const emailAuth = await client.auth.signInWithPassword({
-          email: foundEmail,
-          password,
-        });
-        if (!emailAuth.error && emailAuth.data?.user) {
-          const hydrated = await hydrateProfileAfterAuth(
-            client,
-            emailAuth.data.user,
-            m,
-            String(row.phone || identifier)
-          );
-          const rpcShopName =
-            extractRealShopNameFromRow(row) || hydrated.session.shopName || '';
-          const rpcLogo = extractShopLogoFromRow(row) || hydrated.shopSettings?.logoUrl || '';
-          const rpcAddress =
-            extractShopAddressFromRow(row) || hydrated.shopSettings?.address || '';
-          return {
-            ok: true,
-            session: {
-              ...hydrated.session,
-              displayName: row.owner_name || hydrated.session.displayName,
-              shopName: rpcShopName || undefined,
-            },
-            shopSettings: {
-              ...(hydrated.shopSettings || {}),
-              ...(rpcShopName ? { shopName: rpcShopName } : {}),
-              phone: String(hydrated.shopSettings?.phone || row.phone || identifier),
-              ...(rpcAddress ? { address: rpcAddress } : {}),
-              ...(rpcLogo ? { logoUrl: rpcLogo } : {}),
-            },
-          };
-        }
-        const errLower = emailAuth.error?.message?.toLowerCase() || '';
-        if (errLower.includes('invalid')) {
-          return {
-            ok: false,
-            error: 'পাসওয়ার্ডটি সঠিক নয়। মোবাইল অ্যাপের সঠিক পাসওয়ার্ড দিয়ে আবার চেষ্টা করুন।',
-          };
-        }
-        if (errLower.includes('not confirmed')) {
-          return {
-            ok: false,
-            error: 'এই অ্যাকাউন্টটি এখনও ভেরিফাই/কনফার্ম করা হয়নি। Supabase Auth-এ অ্যাকাউন্টটি Confirm করে আবার চেষ্টা করুন।',
-          };
-        }
-        if (emailAuth.error?.message) {
-          return { ok: false, error: emailAuth.error.message };
-        }
+    const foundEmail =
+      typeof row === 'string' && row.includes('@')
+        ? row.trim()
+        : row && typeof row === 'object'
+        ? extractRowEmail(row)
+        : '';
+    if (foundEmail) {
+      const emailAuth = await client.auth.signInWithPassword({
+        email: foundEmail,
+        password,
+      });
+      if (!emailAuth.error && emailAuth.data?.user) {
+        const objRow = row && typeof row === 'object' ? row : {};
+        const hydrated = await hydrateProfileAfterAuth(
+          client,
+          emailAuth.data.user,
+          m,
+          String(objRow.phone || identifier)
+        );
+        const rpcShopName =
+          extractRealShopNameFromRow(objRow) || hydrated.session.shopName || '';
+        const rpcLogo = extractShopLogoFromRow(objRow) || hydrated.shopSettings?.logoUrl || '';
+        const rpcAddress =
+          extractShopAddressFromRow(objRow) || hydrated.shopSettings?.address || '';
+        return {
+          ok: true,
+          session: {
+            ...hydrated.session,
+            displayName: objRow.owner_name || hydrated.session.displayName,
+            shopName: rpcShopName || undefined,
+          },
+          shopSettings: {
+            ...(hydrated.shopSettings || {}),
+            ...(rpcShopName ? { shopName: rpcShopName } : {}),
+            phone: String(hydrated.shopSettings?.phone || objRow.phone || identifier),
+            ...(rpcAddress ? { address: rpcAddress } : {}),
+            ...(rpcLogo ? { logoUrl: rpcLogo } : {}),
+          },
+        };
+      }
+      const errLower = emailAuth.error?.message?.toLowerCase() || '';
+      if (errLower.includes('invalid')) {
+        return {
+          ok: false,
+          error: 'পাসওয়ার্ডটি সঠিক নয়। মোবাইল অ্যাপের সঠিক পাসওয়ার্ড দিয়ে আবার চেষ্টা করুন।',
+        };
+      }
+      if (errLower.includes('not confirmed')) {
+        return {
+          ok: false,
+          error: 'এই অ্যাকাউন্টটি এখনও ভেরিফাই/কনফার্ম করা হয়নি। Supabase Auth-এ অ্যাকাউন্টটি Confirm করে আবার চেষ্টা করুন।',
+        };
+      }
+      if (emailAuth.error?.message) {
+        return { ok: false, error: emailAuth.error.message };
       }
     }
   }
 
-  // 2. Fallback: Check Salesman table directly when readable (skip if mapped to 'users')
+  // Wave 2: Only if Wave 1 didn't sign in — run salesman table check,
+  // cached-safe user/shop table lookup, remaining phone variants, AND
+  // top phone-to-email conventions ALL IN PARALLEL (no slow sequential waterfall!).
   const discoveredNames = new Set(discoveredTables.map((t) => t.name.toLowerCase()));
-  if (
-    m.salesmen &&
-    m.salesmen.toLowerCase() !== 'users' &&
-    (discoveredNames.size === 0 || discoveredNames.has(m.salesmen.toLowerCase()))
-  ) {
-    const smRes = await safeSelectAll(client, m.salesmen, null, null, true);
-    if (!smRes.error && smRes.data) {
-      for (const r of smRes.data) {
-        const rowPhones = extractRowPhones(r);
-        if (!rowPhones.some((rp) => phonesMatch(identifier, rp))) continue;
-        const rowRole = String(r.role || '').toLowerCase();
-        if (rowRole === 'owner' || rowRole === 'admin') continue;
-
-        const passCheck = await verifyPasswordAgainstRow(r, password);
-        if (passCheck.matched) {
-          const normalized = normalizeSalesmanRow(r);
-          if (!normalized.active) {
-            return { ok: false, error: 'এই সেলসম্যান অ্যাকাউন্টটি ব্লক করা হয়েছে।' };
-          }
-          return {
-            ok: true,
-            session: {
-              role: 'salesman',
-              salesmanId: normalized.id,
-              userId: r.user_id || r.owner_id || r.shop_id || undefined,
-              displayName: normalized.name,
-              phone: normalized.phone || identifier,
-              permissions: normalized.permissions,
-            },
-          };
-        } else if (passCheck.hasPasswordField) {
-          wrongPasswordForFoundAccount = true;
-        }
-      }
-    }
-  }
-
-  // 3. Try Supabase Auth Phone Login (whenever Phone Auth is not explicitly disabled)
-  if (!wrongPasswordForFoundAccount && phoneAuthEnabled !== false) {
-    const phoneAuthAttempts = await Promise.allSettled(
-      variants.slice(0, 4).map((pv) => client.auth.signInWithPassword({ phone: pv, password }))
-    );
-    for (const att of phoneAuthAttempts) {
-      if (att.status === 'fulfilled' && !att.value.error && att.value.data?.user) {
-        const hydrated = await hydrateProfileAfterAuth(client, att.value.data.user, m, identifier);
-        return { ok: true, ...hydrated };
-      }
-    }
-  }
-
-  // 4. Scan ONLY existing user/profile/shop tables IN PARALLEL
   const excludedTables = new Set([
     'products',
     'sales',
@@ -4497,30 +5336,114 @@ export async function loginWithSupabase(
       'profiles',
       'user_profiles',
       'users',
-      'app_users',
       'owners',
       'shops',
-      'shop_profiles',
-      'merchants',
-      'accounts',
-      'business_profiles',
-      'stores',
+      'businesses',
       m.shopSettings,
       ...dynamicAuthTables,
     ])
   ).filter(
-    (tbl) => Boolean(tbl) && (discoveredNames.size === 0 || discoveredNames.has(tbl.toLowerCase()))
+    (tbl) =>
+      Boolean(tbl) &&
+      canQueryTable(tbl) &&
+      (discoveredNames.size === 0 || discoveredNames.has(tbl.toLowerCase()))
   );
 
+  const emailCandidates = local11
+    ? Array.from(
+        new Set([
+          `${local11}@hisabnexa.app`,
+          `${intl13}@hisabnexa.app`,
+          `${noZero10}@hisabnexa.app`,
+          `${local11}@hisabnexa.com`,
+          `${intl13}@hisabnexa.com`,
+          `${local11}@hisab.app`,
+          `${local11}@gmail.com`,
+          `${intl13}@gmail.com`,
+          `user_${local11}@hisabnexa.app`,
+        ])
+      )
+    : [];
+
+  const remainingPhoneVariants =
+    phoneAuthEnabled !== false ? variants.slice(2, 4) : [];
+
+  const canCheckSalesmanTable =
+    Boolean(m.salesmen) &&
+    m.salesmen.toLowerCase() !== 'users' &&
+    canQueryTable(m.salesmen) &&
+    (discoveredNames.size === 0 || discoveredNames.has(m.salesmen.toLowerCase()));
+
+  const [smRes, tableResults, extraPhoneSettled, emailAttemptsSettled] = await Promise.all([
+    canCheckSalesmanTable
+      ? safeSelectAll(client, m.salesmen, null, null, true)
+      : Promise.resolve({ data: null, error: null }),
+    Promise.all(
+      candidateTables.map(async (tbl) => {
+        const res = await client.from(tbl).select('*').limit(500);
+        if (res.error && isMissingTableError(res.error)) {
+          rememberMissingTable(tbl);
+        }
+        return { tbl, res };
+      })
+    ),
+    Promise.allSettled(
+      remainingPhoneVariants.map((pv) => client.auth.signInWithPassword({ phone: pv, password }))
+    ),
+    Promise.allSettled(
+      emailCandidates.map((email) => client.auth.signInWithPassword({ email, password }))
+    ),
+  ]);
+
+  // 2a. Remaining phone auth attempts
+  for (const att of extraPhoneSettled) {
+    if (att.status === 'fulfilled' && !att.value.error && att.value.data?.user) {
+      const hydrated = await hydrateProfileAfterAuth(client, att.value.data.user, m, identifier);
+      return { ok: true, ...hydrated };
+    }
+  }
+
+  // 2b. Phone-to-email convention attempts
+  for (const att of emailAttemptsSettled) {
+    if (att.status === 'fulfilled' && !att.value.error && att.value.data?.user) {
+      const hydrated = await hydrateProfileAfterAuth(client, att.value.data.user, m, identifier);
+      return { ok: true, ...hydrated };
+    }
+  }
+
+  // 2c. Salesman table fallback
+  if (!smRes.error && smRes.data) {
+    for (const r of smRes.data) {
+      const rowPhones = extractRowPhones(r);
+      if (!rowPhones.some((rp) => phonesMatch(identifier, rp))) continue;
+      const rowRole = String(r.role || '').toLowerCase();
+      if (rowRole === 'owner' || rowRole === 'admin') continue;
+
+      const passCheck = await verifyPasswordAgainstRow(r, password);
+      if (passCheck.matched) {
+        const normalized = normalizeSalesmanRow(r);
+        if (!normalized.active) {
+          return { ok: false, error: 'এই সেলসম্যান অ্যাকাউন্টটি ব্লক করা হয়েছে।' };
+        }
+        return {
+          ok: true,
+          session: {
+            role: 'salesman',
+            salesmanId: normalized.id,
+            userId: r.user_id || r.owner_id || r.shop_id || undefined,
+            displayName: normalized.name,
+            phone: normalized.phone || identifier,
+            permissions: normalized.permissions,
+          },
+        };
+      } else if (passCheck.hasPasswordField) {
+        wrongPasswordForFoundAccount = true;
+      }
+    }
+  }
+
+  // 2d. User/shop table matches
   const readableUserTables: string[] = [];
-
-  const tableResults = await Promise.all(
-    candidateTables.map(async (tbl) => {
-      const res = await client.from(tbl).select('*').limit(500);
-      return { tbl, res };
-    })
-  );
-
   for (const { tbl, res } of tableResults) {
     if (res.error) continue;
     const rows = res.data || [];
@@ -4549,7 +5472,6 @@ export async function loginWithSupabase(
     if (phoneRow) {
       matchedTableName = tbl;
 
-      // 4a. Email stored in user/shop row -> Supabase Auth
       const foundEmail = extractRowEmail(phoneRow);
       if (foundEmail) {
         const emailAuth = await client.auth.signInWithPassword({
@@ -4595,7 +5517,6 @@ export async function loginWithSupabase(
         }
       }
 
-      // 4b. Direct / SHA-256 / Base64 password check on table row
       const passCheck = await verifyPasswordAgainstRow(phoneRow, password);
       if (passCheck.matched) {
         const rowRole =
@@ -4631,44 +5552,13 @@ export async function loginWithSupabase(
     }
   }
 
-  // 5. Try common phone-to-email conventions in parallel (only if no explicit wrong password yet)
-  if (!wrongPasswordForFoundAccount && local11) {
-    const emailCandidates = Array.from(
-      new Set([
-        `${local11}@hisabnexa.app`,
-        `${intl13}@hisabnexa.app`,
-        `${noZero10}@hisabnexa.app`,
-        `${local11}@hisabnexa.com`,
-        `${intl13}@hisabnexa.com`,
-        `${local11}@hisabnexa.bd`,
-        `${local11}@hisabnexa.local`,
-        `${local11}@hisab.app`,
-        `${local11}@hisab.com`,
-        `${local11}@app.local`,
-        `${local11}@phone.local`,
-        `${local11}@user.local`,
-        `${local11}@gmail.com`,
-        `${intl13}@gmail.com`,
-        `user_${local11}@hisabnexa.app`,
-      ])
-    );
-
-    const attempts = await Promise.allSettled(
-      emailCandidates.map((email) => client.auth.signInWithPassword({ email, password }))
-    );
-    for (const att of attempts) {
-      if (att.status === 'fulfilled' && !att.value.error && att.value.data?.user) {
-        const hydrated = await hydrateProfileAfterAuth(client, att.value.data.user, m, identifier);
-        return { ok: true, ...hydrated };
-      }
-    }
-  }
-
   const diagnostics: LoginDiagnostics = {
     discoveredTables: discoveredTables.map((t) => t.name),
     readableUserTables,
     phoneAuthEnabled,
     hasLookupRpc,
+    rpcError,
+    rpcRowCount,
   };
 
   if (wrongPasswordForFoundAccount) {
@@ -4689,12 +5579,21 @@ export async function loginWithSupabase(
     };
   }
 
+  if (rpcError && !isMissingRpcError(phoneRpcRes?.error)) {
+    return {
+      ok: false,
+      error: `লগইন লুকআপ ফাংশনে ত্রুটি হয়েছে: ${rpcError}। নিচের "ফোন লগইন সেটআপ (SQL)" বাটনের আপডেট করা SQL-টি আবার Run করুন।`,
+      needsLoginFixSql: true,
+      diagnostics,
+    };
+  }
+
   return {
     ok: false,
     error: hasLookupRpc
-      ? 'এই ফোন নাম্বারটি ডাটাবেজে পাওয়া যায়নি অথবা পুরোনো লুকআপ SQL চালু আছে। সঠিক ফোন নাম্বার/আইডি ও পাসওয়ার্ড দিন অথবা নিচের "ফোন লগইন সেটআপ (SQL)" বাটনের আপডেট করা SQL-টি ১ বার Run করুন।'
+      ? 'এই ফোন নাম্বারটি ডাটাবেজে পাওয়া যায়নি। মোবাইল অ্যাপে ব্যবহৃত সঠিক ফোন নাম্বার অথবা ইমেইল আইডি ও পাসওয়ার্ড দিয়ে লগইন করুন।'
       : 'অ্যাপের ফোন নাম্বার দিয়ে লগইন সম্পন্ন করতে সুপারবেজে ফোন লগইন লুকআপ ফাংশন সক্রিয় থাকা প্রয়োজন (কারণ অ্যাপের ইউজার টেবিল RLS দ্বারা সুরক্ষিত)। নিচের "ফোন লগইন সেটআপ (SQL)" বাটনের SQL-টি সুপারবেজে ১ বার Run করলেই ফোন নাম্বার ও পাসওয়ার্ড দিয়ে সাথে সাথে লগইন হবে।',
-    needsLoginFixSql: true,
+    needsLoginFixSql: !hasLookupRpc,
     diagnostics,
   };
 }
@@ -5268,7 +6167,8 @@ function isOptionalTableError(err: { message?: string } | null | undefined): boo
 export async function fetchAllSupabaseData(
   config: SupabaseConfig,
   userId?: string,
-  businessIdOverride?: string
+  businessIdOverride?: string,
+  forceRefresh = false
 ): Promise<{
   products: Product[];
   invoices: SaleInvoice[];
@@ -5280,8 +6180,19 @@ export async function fetchAllSupabaseData(
   businessId?: string;
   warnings: string[];
   missingOptionalTables: string[];
+  authFailed?: boolean;
+  failedTables?: {
+    products?: boolean;
+    sales?: boolean;
+    customers?: boolean;
+    salesmen?: boolean;
+    expenses?: boolean;
+    stockInvoices?: boolean;
+  };
 }> {
-  const dedupeKey = `${config.projectUrl}::${userId || ''}::${businessIdOverride || ''}`;
+  loadMissingTablesForProject(config.projectUrl);
+  // Deduplicate strictly by project + userId so quickSession -> hydrated.session never spawns duplicate parallel storms
+  const dedupeKey = `${config.projectUrl}::${userId || ''}`;
   const activePromise = inFlightFetchMap.get(dedupeKey);
   if (activePromise) return activePromise;
 
@@ -5289,14 +6200,29 @@ export async function fetchAllSupabaseData(
     const client = getSupabaseClient(config);
     if (!client) throw new Error('Supabase client is not configured.');
 
-    // Strictly verify the actual authenticated Supabase Auth user ID
+    // Strictly verify the actual authenticated Supabase Auth user ID (fast 2.5s cap)
     let authUid: string | null = null;
+    let sessionMetaBiz: string | null = null;
     try {
-      const sessRes = await client.auth.getSession();
-      if (sessRes.data?.session?.user?.id && isUuid(sessRes.data.session.user.id)) {
-        authUid = sessRes.data.session.user.id;
-      } else {
-        const userRes = await client.auth.getUser();
+      const sessRes = await withTimeoutFallback<any>(
+        client.auth.getSession(),
+        2500,
+        { data: { session: null } }
+      );
+      const sessUser = sessRes.data?.session?.user;
+      if (sessUser?.id && isUuid(sessUser.id)) {
+        authUid = sessUser.id;
+        const metaBiz =
+          sessUser.user_metadata?.business_id ??
+          sessUser.user_metadata?.businessId ??
+          sessUser.user_metadata?.shop_id;
+        if (isUuid(metaBiz)) sessionMetaBiz = String(metaBiz).trim();
+      } else if (!userId || !isUuid(userId)) {
+        const userRes = await withTimeoutFallback<any>(
+          client.auth.getUser(),
+          2500,
+          { data: { user: null } }
+        );
         if (userRes.data?.user?.id && isUuid(userRes.data.user.id)) {
           authUid = userRes.data.user.id;
         }
@@ -5319,6 +6245,7 @@ export async function fetchAllSupabaseData(
         shopSettings: null,
         warnings: ['Please sign in with your account to view your business data.'],
         missingOptionalTables: [],
+        authFailed: true,
       };
     }
 
@@ -5328,33 +6255,101 @@ export async function fetchAllSupabaseData(
     }
     lastAuthenticatedUserId = effectiveUserId;
 
-    await ensureSchemaDiscovered(config);
-
     if (businessIdOverride && isUuid(businessIdOverride)) {
       setResolvedBusinessId(businessIdOverride);
+    } else if (sessionMetaBiz && !resolvedBusinessIdCache) {
+      setResolvedBusinessId(sessionMetaBiz);
     }
 
     const m = { ...DEFAULT_TABLE_MAPPING, ...(config.tableMapping || {}) };
     const expensesTable = m.expenses || 'expenses';
     const stockInvoicesTable = m.stockInvoices || 'stock_invoices';
 
-    // Resolve this specific user's business_id BEFORE querying tables
+    // Use already-known business_id immediately (zero extra blocking HTTP roundtrips before data load)
     let discoveredBusinessId: string | null = isUuid(businessIdOverride)
       ? businessIdOverride.trim()
-      : resolvedBusinessIdCache;
-    if (!discoveredBusinessId) {
-      discoveredBusinessId = await resolveBusinessIdFromClient(client, effectiveUserId);
+      : resolvedBusinessIdCache || sessionMetaBiz || null;
+
+    // Fetch schema discovery quickly ONLY if not cached yet (never block sync on restricted OpenAPI)
+    if (!forceRefresh && discoveredColumnsCache.size === 0) {
+      await withTimeoutFallback(ensureSchemaDiscovered(config), 500, undefined);
     }
 
-    let [prodRes, saleRes, custRes, smRes, shopRes, expRes, stockInvRes] = await Promise.all([
-      safeSelectAll(client, m.products, effectiveUserId, discoveredBusinessId),
-      safeSelectAll(client, m.sales, effectiveUserId, discoveredBusinessId),
-      safeSelectAll(client, m.customers, effectiveUserId, discoveredBusinessId),
-      safeSelectAll(client, m.salesmen, effectiveUserId, discoveredBusinessId),
-      safeSelectAll(client, m.shopSettings, effectiveUserId, discoveredBusinessId),
-      safeSelectAll(client, expensesTable, effectiveUserId, discoveredBusinessId),
-      safeSelectAll(client, stockInvoicesTable, effectiveUserId, discoveredBusinessId),
+    const bizDiscoveryTables = !discoveredBusinessId
+      ? ['businesses', 'business_members', 'profiles', 'shops'].filter(
+          (tbl) => tbl.toLowerCase() !== m.shopSettings.toLowerCase() && canQueryTable(tbl)
+        )
+      : [];
+
+    const timeoutTableRes = { data: [] as any[], error: { message: 'timeout', code: 'TIMEOUT' } };
+    // Wave 1 (4 priority tables): stays comfortably inside the browser's 6-connection pool per origin
+    // so products & sales get full bandwidth and avoid zombie timeouts.
+    let [prodRes, saleRes, custRes, stockInvRes] = await Promise.all([
+      safeSelectAll(client, m.products, effectiveUserId, discoveredBusinessId, false, 15000),
+      safeSelectAll(client, m.sales, effectiveUserId, discoveredBusinessId, false, 15000),
+      safeSelectAll(client, m.customers, effectiveUserId, discoveredBusinessId, false, 12000),
+      safeSelectAll(client, stockInvoicesTable, effectiveUserId, discoveredBusinessId, false, 12000),
     ]);
+
+    // Wave 2 (3 smaller metadata tables)
+    let [smRes, shopRes, expRes] = await Promise.all([
+      safeSelectAll(client, m.salesmen, effectiveUserId, discoveredBusinessId, false, 10000),
+      safeSelectAll(client, m.shopSettings, effectiveUserId, discoveredBusinessId, false, 10000),
+      safeSelectAll(client, expensesTable, effectiveUserId, discoveredBusinessId, false, 10000),
+    ]);
+
+    // Single clean retry with smaller batch ONLY for timed-out core tables (previous sockets are already aborted)
+    if (prodRes.error?.code === 'TIMEOUT' || saleRes.error?.code === 'TIMEOUT') {
+      const [retryProd, retrySale] = await Promise.all([
+        prodRes.error?.code === 'TIMEOUT'
+          ? withTimeoutFallback(
+              safeSelectAll(client, m.products, effectiveUserId, discoveredBusinessId, false, 12000, 300),
+              12500,
+              timeoutTableRes
+            )
+          : Promise.resolve(prodRes),
+        saleRes.error?.code === 'TIMEOUT'
+          ? withTimeoutFallback(
+              safeSelectAll(client, m.sales, effectiveUserId, discoveredBusinessId, false, 12000, 300),
+              12500,
+              timeoutTableRes
+            )
+          : Promise.resolve(saleRes),
+      ]);
+      prodRes = retryProd;
+      saleRes = retrySale;
+    }
+
+    // Always probe bizDiscoveryTables whenever business_id is still unknown (even if a core table
+    // already returned rows without business_id) so mobile-app rows keyed by business_id are discovered.
+    const coreTimedOut =
+      prodRes.error?.code === 'TIMEOUT' && saleRes.error?.code === 'TIMEOUT';
+    const bizDiscoveryResults =
+      bizDiscoveryTables.length > 0 && !coreTimedOut
+        ? await withTimeoutFallback(
+            Promise.all(
+              bizDiscoveryTables.map(async (tbl) => ({
+                tbl,
+                rows: await safeQueryScopedRows(
+                  client,
+                  tbl,
+                  [
+                    { col: 'user_id', val: effectiveUserId },
+                    { col: 'owner_id', val: effectiveUserId },
+                    { col: 'id', val: effectiveUserId },
+                  ],
+                  5
+                ),
+              }))
+            ),
+            2500,
+            [] as Array<{ tbl: string; rows: any[] }>
+          )
+        : ([] as Array<{ tbl: string; rows: any[] }>);
+
+    const shouldFetchBizParallel = bizDiscoveryTables.some(
+      (t) => t.toLowerCase() === 'businesses'
+    );
 
     const cacheRowsCols = (tableName: string, rows: any[] | null | undefined) => {
       if (!rows || rows.length === 0) return;
@@ -5398,15 +6393,31 @@ export async function fetchAllSupabaseData(
 
     // Capture tenant IDs strictly from rows verified to belong to effectiveUserId
     const initialBizId = discoveredBusinessId;
+    const initialShopId = resolvedTenantIdsCache.shop_id || null;
+    const initialStoreId = resolvedTenantIdsCache.store_id || null;
     const scanOwnedRowsForBiz = (rows: any[] | null | undefined, tblName: string | undefined) => {
       if (!rows) return;
+      const tblLow = (tblName || '').toLowerCase();
       for (const r of rows) {
-        const ownerCandidates = [r.user_id, r.owner_id, r.uid, r.created_by, r.merchant_id].filter(
-          (v) => v !== undefined && v !== null && String(v).trim() !== ''
-        );
-        const matchesUser = ownerCandidates.some(
-          (v) => String(v).trim().toLowerCase() === effectiveUserId.toLowerCase()
-        );
+        const ownerCandidates = [
+          r.user_id,
+          r.owner_id,
+          r.uid,
+          r.created_by,
+          r.merchant_id,
+          r.auth_id,
+          r.auth_user_id,
+          r.profile_id,
+        ].filter((v) => v !== undefined && v !== null && String(v).trim() !== '');
+        const isSelfIdRow =
+          ['profiles', 'user_profiles', 'users', 'app_users', 'owners', 'accounts'].includes(tblLow) &&
+          r.id !== undefined &&
+          String(r.id).trim().toLowerCase() === effectiveUserId.toLowerCase();
+        const matchesUser =
+          isSelfIdRow ||
+          ownerCandidates.some(
+            (v) => String(v).trim().toLowerCase() === effectiveUserId.toLowerCase()
+          );
         if (!matchesUser) continue;
         captureTenantIdsFromRow(r, tblName, effectiveUserId);
         if (!discoveredBusinessId) {
@@ -5419,6 +6430,9 @@ export async function fetchAllSupabaseData(
       }
     };
 
+    for (const entry of bizDiscoveryResults) {
+      scanOwnedRowsForBiz(entry.rows, entry.tbl);
+    }
     scanOwnedRowsForBiz(prodRes.data, m.products);
     scanOwnedRowsForBiz(saleRes.data, m.sales);
     scanOwnedRowsForBiz(shopRes.data, m.shopSettings);
@@ -5427,25 +6441,74 @@ export async function fetchAllSupabaseData(
     scanOwnedRowsForBiz(expRes.data, expensesTable);
     scanOwnedRowsForBiz(stockInvRes.data, stockInvoicesTable);
 
-    // If a new business_id was discovered from the user's own rows after the initial query,
-    // re-fetch once with business_id so mobile rows keyed only by business_id also appear.
-    if (!initialBizId && discoveredBusinessId) {
-      [prodRes, saleRes, custRes, smRes, shopRes, expRes, stockInvRes] = await Promise.all([
-        safeSelectAll(client, m.products, effectiveUserId, discoveredBusinessId),
-        safeSelectAll(client, m.sales, effectiveUserId, discoveredBusinessId),
-        safeSelectAll(client, m.customers, effectiveUserId, discoveredBusinessId),
-        safeSelectAll(client, m.salesmen, effectiveUserId, discoveredBusinessId),
-        safeSelectAll(client, m.shopSettings, effectiveUserId, discoveredBusinessId),
-        safeSelectAll(client, expensesTable, effectiveUserId, discoveredBusinessId),
-        safeSelectAll(client, stockInvoicesTable, effectiveUserId, discoveredBusinessId),
-      ]);
-      cacheRowsCols(m.products, prodRes.data);
-      cacheRowsCols(m.sales, saleRes.data);
-      cacheRowsCols(m.customers, custRes.data);
-      cacheRowsCols(m.salesmen, smRes.data);
-      cacheRowsCols(m.shopSettings, shopRes.data);
-      cacheRowsCols(expensesTable, expRes.data);
-      cacheRowsCols(stockInvoicesTable, stockInvRes.data);
+    const discoveredNewTenantId =
+      (!initialBizId && Boolean(discoveredBusinessId)) ||
+      (!initialShopId && Boolean(resolvedTenantIdsCache.shop_id)) ||
+      (!initialStoreId && Boolean(resolvedTenantIdsCache.store_id));
+
+    // If a new business_id / shop_id / store_id was discovered from the user's own rows after the
+    // initial query, re-fetch ALL non-timed-out core tables and MERGE unique rows by id (never skip
+    // tables that already returned 1+ web rows, and never discard already-loaded rows).
+    if (discoveredNewTenantId && !coreTimedOut) {
+      const mergeResRows = (
+        prev: { data: any[] | null; error: any },
+        next: { data: any[] | null; error: any },
+        tblName: string
+      ) => {
+        if (next.error || !next.data || next.data.length === 0) return prev;
+        cacheRowsCols(tblName, next.data);
+        const base = !prev.error && prev.data ? prev.data : [];
+        if (base.length === 0) return next;
+        const merged: any[] = [];
+        const seenIds = new Set<string>();
+        for (const row of base) {
+          const rid = row?.id !== undefined && row?.id !== null ? String(row.id) : '';
+          if (rid) {
+            if (seenIds.has(rid)) continue;
+            seenIds.add(rid);
+          }
+          merged.push(row);
+        }
+        for (const row of next.data) {
+          const rid = row?.id !== undefined && row?.id !== null ? String(row.id) : '';
+          if (rid) {
+            if (seenIds.has(rid)) continue;
+            seenIds.add(rid);
+          }
+          merged.push(row);
+        }
+        return { data: merged, error: null };
+      };
+      const refetchTargets: Array<{
+        key: 'prod' | 'sale' | 'cust' | 'sm' | 'shop' | 'exp' | 'stockInv';
+        tbl: string;
+      }> = [];
+      if (prodRes.error?.code !== 'TIMEOUT') refetchTargets.push({ key: 'prod', tbl: m.products });
+      if (saleRes.error?.code !== 'TIMEOUT') refetchTargets.push({ key: 'sale', tbl: m.sales });
+      if (custRes.error?.code !== 'TIMEOUT') refetchTargets.push({ key: 'cust', tbl: m.customers });
+      if (stockInvRes.error?.code !== 'TIMEOUT') refetchTargets.push({ key: 'stockInv', tbl: stockInvoicesTable });
+      if (smRes.error?.code !== 'TIMEOUT') refetchTargets.push({ key: 'sm', tbl: m.salesmen });
+      if (shopRes.error?.code !== 'TIMEOUT') refetchTargets.push({ key: 'shop', tbl: m.shopSettings });
+      if (expRes.error?.code !== 'TIMEOUT') refetchTargets.push({ key: 'exp', tbl: expensesTable });
+
+      for (let i = 0; i < refetchTargets.length; i += 4) {
+        const chunk = refetchTargets.slice(i, i + 4);
+        const results = await Promise.all(
+          chunk.map((t) =>
+            safeSelectAll(client, t.tbl, effectiveUserId, discoveredBusinessId, false, 8000)
+          )
+        );
+        chunk.forEach((t, idx) => {
+          const next = results[idx];
+          if (t.key === 'prod') prodRes = mergeResRows(prodRes, next, t.tbl);
+          else if (t.key === 'sale') saleRes = mergeResRows(saleRes, next, t.tbl);
+          else if (t.key === 'cust') custRes = mergeResRows(custRes, next, t.tbl);
+          else if (t.key === 'stockInv') stockInvRes = mergeResRows(stockInvRes, next, t.tbl);
+          else if (t.key === 'sm') smRes = mergeResRows(smRes, next, t.tbl);
+          else if (t.key === 'shop') shopRes = mergeResRows(shopRes, next, t.tbl);
+          else if (t.key === 'exp') expRes = mergeResRows(expRes, next, t.tbl);
+        });
+      }
     }
 
     const errors: string[] = [];
@@ -5491,11 +6554,21 @@ export async function fetchAllSupabaseData(
       const tableCols = tableName ? discoveredColumnsCache.get(tableName) : undefined;
       const filtered = rows.filter((r) => {
         if (!r || typeof r !== 'object') return false;
-        const ownerVals = [r.user_id, r.owner_id, r.uid, r.created_by, r.merchant_id]
+        const strongOwnerVals = [
+          r.user_id,
+          r.owner_id,
+          r.uid,
+          r.merchant_id,
+          r.auth_id,
+          r.auth_user_id,
+          r.profile_id,
+          r.account_id,
+          r.seller_id,
+        ]
           .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
           .map((v) => String(v).trim().toLowerCase());
-        if (ownerVals.length > 0) {
-          return ownerVals.includes(effLower);
+        if (strongOwnerVals.length > 0) {
+          return strongOwnerVals.includes(effLower);
         }
         const tenantVals = [
           r.business_id,
@@ -5509,6 +6582,9 @@ export async function fetchAllSupabaseData(
           .map((v) => String(v).trim().toLowerCase());
         if (tenantVals.some((v) => verifiedTenantIds.has(v))) {
           return true;
+        }
+        if (r.created_by !== undefined && r.created_by !== null && String(r.created_by).trim() !== '') {
+          return String(r.created_by).trim().toLowerCase() === effLower;
         }
         return false;
       });
@@ -5536,6 +6612,9 @@ export async function fetchAllSupabaseData(
       primaryTable: string,
       alternates: string[]
     ): Promise<{ res: T; table: string }> => {
+      if (currentRes.error?.code === 'TIMEOUT') {
+        return { res: currentRes, table: primaryTable };
+      }
       if (
         !currentRes.error &&
         currentRes.data &&
@@ -5581,7 +6660,9 @@ export async function fetchAllSupabaseData(
         tbl === 'stock_history' ||
         tbl === 'stock_logs' ||
         tbl === 'stock_movements' ||
-        tbl === 'inventory_logs';
+        tbl === 'inventory_logs' ||
+        tbl === 'inventory_transactions' ||
+        tbl === 'stock_ledger';
       if (!isLedgerTable) return true;
       const typeStr = String(
         row.type ??
@@ -5613,10 +6694,110 @@ export async function fetchAllSupabaseData(
       return true;
     };
 
-    const [altCust, altExp] = await Promise.all([
-      tryAlternateTable(custRes, m.customers, ['clients', 'parties', 'customer']),
-      tryAlternateTable(expRes, expensesTable, ['expense', 'costs', 'expenditures']),
-    ]);
+    const extraSalesTables = [
+      'sales',
+      'invoices',
+      'orders',
+      'sale_invoices',
+      'sales_invoices',
+      'pos_sales',
+      'bills',
+    ].filter((tbl) => tbl.toLowerCase() !== m.sales.toLowerCase() && canQueryTable(tbl));
+    const primaryPurchaseTables = Array.from(
+      new Set([
+        stockInvoicesTable,
+        'stock_invoices',
+        'purchases',
+        'stock_purchases',
+        'purchase_invoices',
+        'purchase_orders',
+        'stock_entries',
+      ])
+    ).filter(
+      (tbl) => tbl.toLowerCase() === stockInvoicesTable.toLowerCase() || canQueryTable(tbl)
+    );
+    const extraPrimaryTables = primaryPurchaseTables.filter(
+      (t) => t.toLowerCase() !== stockInvoicesTable.toLowerCase()
+    );
+    const ledgerPurchaseTables = ['stock_in', 'stock_transactions'].filter(
+      (tbl) =>
+        !primaryPurchaseTables.some((p) => p.toLowerCase() === tbl.toLowerCase()) &&
+        canQueryTable(tbl)
+    );
+
+    const emptyTableRes = { data: [] as any[], error: null as any };
+    // Skip extra fallback/alternate table probes when core tables already timed out on a slow network
+    const [altProd, altCust, altExp, extraSaleResults, extraPrimaryRes, ledgerResults] = coreTimedOut
+      ? [
+          { res: prodRes, table: m.products },
+          { res: custRes, table: m.customers },
+          { res: expRes, table: expensesTable },
+          [] as Array<{ tbl: string; res: { data: any[] | null; error: any } }>,
+          [] as Array<{ tbl: string; res: { data: any[] | null; error: any } }>,
+          [] as Array<{ tbl: string; res: { data: any[] | null; error: any } }>,
+        ]
+      : await Promise.all([
+        withTimeoutFallback(
+          tryAlternateTable(prodRes, m.products, ['product', 'items', 'inventory']),
+          3000,
+          { res: prodRes, table: m.products }
+        ),
+        withTimeoutFallback(
+          tryAlternateTable(custRes, m.customers, ['clients', 'parties', 'customer']),
+          3000,
+          { res: custRes, table: m.customers }
+        ),
+        withTimeoutFallback(
+          tryAlternateTable(expRes, expensesTable, ['expense', 'costs']),
+          3000,
+          { res: expRes, table: expensesTable }
+        ),
+        withTimeoutFallback(
+          Promise.all(
+            extraSalesTables.map(async (tbl) => ({
+              tbl,
+              res: await withTimeoutFallback(
+                safeSelectAll(client, tbl, effectiveUserId, discoveredBusinessId),
+                2800,
+                emptyTableRes
+              ),
+            }))
+          ),
+          3500,
+          [] as Array<{ tbl: string; res: { data: any[] | null; error: any } }>
+        ),
+        withTimeoutFallback(
+          Promise.all(
+            extraPrimaryTables.map(async (tbl) => ({
+              tbl,
+              res: await withTimeoutFallback(
+                safeSelectAll(client, tbl, effectiveUserId, discoveredBusinessId, false, 5500),
+                6500,
+                emptyTableRes
+              ),
+            }))
+          ),
+          7500,
+          [] as Array<{ tbl: string; res: { data: any[] | null; error: any } }>
+        ),
+        withTimeoutFallback(
+          Promise.all(
+            ledgerPurchaseTables.map(async (tbl) => ({
+              tbl,
+              res: await withTimeoutFallback(
+                safeSelectAll(client, tbl, effectiveUserId, discoveredBusinessId, false, 5500),
+                6500,
+                emptyTableRes
+              ),
+            }))
+          ),
+          7500,
+          [] as Array<{ tbl: string; res: { data: any[] | null; error: any } }>
+        ),
+      ]);
+
+    prodRes = altProd.res;
+    const effectiveProductsTable = altProd.table;
     custRes = altCust.res;
     const effectiveCustomersTable = altCust.table;
     expRes = altExp.res;
@@ -5677,43 +6858,13 @@ export async function fetchAllSupabaseData(
     if (!saleRes.error && saleRes.data) {
       addUniqueSalesRows(saleRes.data, m.sales);
     }
-    const extraSalesTables = ['sales', 'invoices', 'orders'].filter(
-      (tbl) => tbl.toLowerCase() !== m.sales.toLowerCase() && canQueryTable(tbl)
-    );
-    if (extraSalesTables.length > 0) {
-      const extraSaleResults = await Promise.all(
-        extraSalesTables.map(async (tbl) => ({
-          tbl,
-          res: await safeSelectAll(client, tbl, effectiveUserId, discoveredBusinessId),
-        }))
-      );
-      for (const { tbl, res } of extraSaleResults) {
-        if (!res.error && res.data && res.data.length > 0) {
-          cacheRowsCols(tbl, res.data);
-          addUniqueSalesRows(res.data, tbl);
-        }
+    for (const { tbl, res } of extraSaleResults) {
+      if (!res.error && res.data && res.data.length > 0) {
+        cacheRowsCols(tbl, res.data);
+        addUniqueSalesRows(res.data, tbl);
       }
     }
     const effectiveSalesTable = collectedSalesRows[0]?.tbl || m.sales;
-
-    // Collect ALL strictly user-owned purchase records across primary invoice tables
-    // (only probes tables not cached as missing so hidden-OpenAPI syncs stay fast)
-    const primaryPurchaseTables = Array.from(
-      new Set([
-        stockInvoicesTable,
-        'stock_invoices',
-        'purchases',
-        'stock_purchases',
-        'purchase_invoices',
-      ])
-    ).filter(
-      (tbl) => tbl.toLowerCase() === stockInvoicesTable.toLowerCase() || canQueryTable(tbl)
-    );
-    const ledgerPurchaseTables = ['stock_in', 'stock_transactions'].filter(
-      (tbl) =>
-        !primaryPurchaseTables.some((p) => p.toLowerCase() === tbl.toLowerCase()) &&
-        canQueryTable(tbl)
-    );
 
     const collectedPurchaseRows: Array<{ tbl: string; row: Record<string, any> }> = [];
     const seenPurchaseIds = new Map<string, string>();
@@ -5728,7 +6879,14 @@ export async function fetchAllSupabaseData(
         const idKey = r.id ? String(r.id).trim().toLowerCase() : '';
         if (idKey && seenPurchaseIds.has(idKey)) continue;
         const refIdKey = String(
-          r.stock_invoice_id ?? r.purchase_invoice_id ?? r.reference_id ?? r.invoice_id ?? ''
+          r.stock_invoice_id ??
+            r.purchase_invoice_id ??
+            r.purchase_order_id ??
+            r.stock_entry_id ??
+            r.purchase_id ??
+            r.reference_id ??
+            r.invoice_id ??
+            ''
         )
           .trim()
           .toLowerCase();
@@ -5736,7 +6894,17 @@ export async function fetchAllSupabaseData(
         // Only cross-table ref dedupe when coming from another table / ledger log
         if (prevRefTbl && (isLedger || prevRefTbl !== tblLow)) continue;
 
-        const invNoRaw = String(r.invoice_no ?? r.invoiceNo ?? r.invoice_number ?? r.bill_no ?? '').trim();
+        const invNoRaw = String(
+          r.invoice_no ??
+            r.invoiceNo ??
+            r.invoice_number ??
+            r.purchase_no ??
+            r.purchaseNo ??
+            r.bill_no ??
+            r.memo_no ??
+            r.order_no ??
+            ''
+        ).trim();
         const invNoKey = !isGenericInvoiceNo(invNoRaw) ? invNoRaw.toLowerCase() : '';
         const prevInvTbl = invNoKey ? seenPurchaseInvoiceNoTable.get(invNoKey) : undefined;
         // Dedupe by invoice_no ONLY across DIFFERENT tables — never drop distinct-ID invoices in the same table
@@ -5782,40 +6950,18 @@ export async function fetchAllSupabaseData(
     if (!stockInvRes.error && stockInvRes.data) {
       addUniquePurchaseRows(stockInvRes.data, stockInvoicesTable, false);
     }
-
-    const extraPrimaryTables = primaryPurchaseTables.filter(
-      (t) => t.toLowerCase() !== stockInvoicesTable.toLowerCase()
-    );
-    if (extraPrimaryTables.length > 0) {
-      const extraPrimaryRes = await Promise.all(
-        extraPrimaryTables.map(async (tbl) => ({
-          tbl,
-          res: await safeSelectAll(client, tbl, effectiveUserId, discoveredBusinessId),
-        }))
-      );
-      for (const { tbl, res } of extraPrimaryRes) {
-        if (!res.error && res.data) {
-          anyPurchaseTableOk = true;
-          cacheRowsCols(tbl, res.data);
-          addUniquePurchaseRows(res.data, tbl, false);
-        }
+    for (const { tbl, res } of extraPrimaryRes) {
+      if (!res.error && res.data) {
+        anyPurchaseTableOk = true;
+        cacheRowsCols(tbl, res.data);
+        addUniquePurchaseRows(res.data, tbl, false);
       }
     }
-
-    // Also inspect stock_in / stock ledger tables and merge non-duplicate standalone purchase entries
-    if (ledgerPurchaseTables.length > 0) {
-      const ledgerResults = await Promise.all(
-        ledgerPurchaseTables.map(async (tbl) => ({
-          tbl,
-          res: await safeSelectAll(client, tbl, effectiveUserId, discoveredBusinessId),
-        }))
-      );
-      for (const { tbl, res } of ledgerResults) {
-        if (!res.error && res.data && res.data.length > 0) {
-          anyPurchaseTableOk = true;
-          cacheRowsCols(tbl, res.data);
-          addUniquePurchaseRows(res.data, tbl, true);
-        }
+    for (const { tbl, res } of ledgerResults) {
+      if (!res.error && res.data && res.data.length > 0) {
+        anyPurchaseTableOk = true;
+        cacheRowsCols(tbl, res.data);
+        addUniquePurchaseRows(res.data, tbl, true);
       }
     }
 
@@ -5865,69 +7011,76 @@ export async function fetchAllSupabaseData(
         { tbl: 'sale_items', fkCols: ['sale_id', 'invoice_id', 'sales_id'] },
         { tbl: 'invoice_items', fkCols: ['invoice_id', 'sale_id'] },
         { tbl: 'order_items', fkCols: ['order_id', 'sale_id'] },
-      ];
-      for (const { tbl: childTbl, fkCols } of childCandidates) {
-        if (!canQueryTable(childTbl)) continue;
-        if (rawSales.every(saleHasItems)) break;
-        let loaded = false;
-        for (const fkCol of fkCols) {
-          const childCols = discoveredColumnsCache.get(childTbl);
-          if (childCols && childCols.size > 0 && !childCols.has(fkCol)) continue;
-          if (missingColumnsCache.get(childTbl)?.has(fkCol)) continue;
-          const filterVals =
-            ownedSaleUuidIds.length > 0
-              ? ownedSaleUuidIds.slice(0, 500)
-              : ownedSaleIds.slice(0, 500);
-          if (filterVals.length === 0) continue;
-          const childRes = await client.from(childTbl).select('*').in(fkCol, filterVals);
-          if (!childRes.error && childRes.data && childRes.data.length > 0) {
-            cacheRowsCols(childTbl, childRes.data);
-            const grouped = new Map<string, any[]>();
-            childRes.data.forEach((it: any) => {
-              const ownerVals = [it.user_id, it.owner_id, it.uid, it.created_by, it.merchant_id]
-                .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
-                .map((v) => String(v).trim().toLowerCase());
-              if (ownerVals.length > 0 && !ownerVals.includes(effectiveUserId.toLowerCase())) {
-                return;
+      ].filter((c) => canQueryTable(c.tbl));
+
+      const filterVals =
+        ownedSaleUuidIds.length > 0
+          ? ownedSaleUuidIds.slice(0, 500)
+          : ownedSaleIds.slice(0, 500);
+
+      if (filterVals.length > 0 && childCandidates.length > 0) {
+        const childResults = await Promise.all(
+          childCandidates.map(async ({ tbl: childTbl, fkCols }) => {
+            for (const fkCol of fkCols) {
+              const childCols = discoveredColumnsCache.get(childTbl);
+              if (childCols && childCols.size > 0 && !childCols.has(fkCol)) continue;
+              if (missingColumnsCache.get(childTbl)?.has(fkCol)) continue;
+              const childRes = await client.from(childTbl).select('*').in(fkCol, filterVals);
+              if (!childRes.error && childRes.data && childRes.data.length > 0) {
+                cacheRowsCols(childTbl, childRes.data);
+                return { fkCol, rows: childRes.data };
               }
-              const rawFk = String(
-                it[fkCol] ?? it.sale_id ?? it.sales_id ?? it.invoice_id ?? it.order_id ?? ''
-              )
-                .trim()
-                .toLowerCase();
-              const sid = ownedSetLower.has(rawFk) ? rawFk : saleIdByInvNoLower.get(rawFk) || '';
-              if (!sid) return;
-              const arr = grouped.get(sid) || [];
-              arr.push(it);
-              grouped.set(sid, arr);
-            });
-            if (grouped.size > 0) {
-              rawSales = rawSales.map((r) => {
-                if (saleHasItems(r)) return r;
-                const matched = grouped.get(String(r.id || '').trim().toLowerCase());
-                return matched && matched.length > 0 ? { ...r, items: matched } : r;
-              });
-              loaded = true;
-              break;
+              if (childRes.error) {
+                if (isMissingTableError(childRes.error)) {
+                  rememberMissingTable(childTbl);
+                  return null;
+                }
+                const missingCol = extractMissingColumnFromError(childRes.error.message || '');
+                if (missingCol) {
+                  rememberMissingColumn(childTbl, missingCol);
+                  continue;
+                }
+                if ((childRes.error.message || '').toLowerCase().includes('invalid input syntax for type uuid')) {
+                  continue;
+                }
+                return null;
+              }
+              return null;
             }
-          }
-          if (childRes.error) {
-            if (isMissingTableError(childRes.error)) {
-              rememberMissingTable(childTbl);
-              break;
+            return null;
+          })
+        );
+
+        const grouped = new Map<string, any[]>();
+        for (const entry of childResults) {
+          if (!entry) continue;
+          const { fkCol, rows } = entry;
+          rows.forEach((it: any) => {
+            const ownerVals = [it.user_id, it.owner_id, it.uid, it.created_by, it.merchant_id]
+              .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
+              .map((v) => String(v).trim().toLowerCase());
+            if (ownerVals.length > 0 && !ownerVals.includes(effectiveUserId.toLowerCase())) {
+              return;
             }
-            const missingCol = extractMissingColumnFromError(childRes.error.message || '');
-            if (missingCol) {
-              rememberMissingColumn(childTbl, missingCol);
-              continue;
-            }
-            if ((childRes.error.message || '').toLowerCase().includes('invalid input syntax for type uuid')) {
-              continue;
-            }
-            break;
-          }
+            const rawFk = String(
+              it[fkCol] ?? it.sale_id ?? it.sales_id ?? it.invoice_id ?? it.order_id ?? ''
+            )
+              .trim()
+              .toLowerCase();
+            const sid = ownedSetLower.has(rawFk) ? rawFk : saleIdByInvNoLower.get(rawFk) || '';
+            if (!sid) return;
+            const arr = grouped.get(sid) || [];
+            arr.push(it);
+            grouped.set(sid, arr);
+          });
         }
-        if (loaded && rawSales.every(saleHasItems)) break;
+        if (grouped.size > 0) {
+          rawSales = rawSales.map((r) => {
+            if (saleHasItems(r)) return r;
+            const matched = grouped.get(String(r.id || '').trim().toLowerCase());
+            return matched && matched.length > 0 ? { ...r, items: matched } : r;
+          });
+        }
       }
     }
 
@@ -5960,11 +7113,19 @@ export async function fetchAllSupabaseData(
     const collectedShopRows: Array<{ tbl: string; row: Record<string, any> }> = [];
     const primaryShopRows = filterShopRows(shopRes.data || []);
     primaryShopRows.forEach((r) => collectedShopRows.push({ tbl: m.shopSettings, row: r }));
+    for (const entry of bizDiscoveryResults) {
+      if (entry.rows.length > 0 && ['businesses', 'shops', 'shop_profiles', 'profiles', 'user_profiles'].includes(entry.tbl.toLowerCase())) {
+        filterShopRows(entry.rows).forEach((r) => collectedShopRows.push({ tbl: entry.tbl, row: r }));
+      }
+    }
 
     const shopCandidates = Array.from(
       new Set(['shop_settings', 'businesses', 'shops', 'profiles'])
     ).filter(
-      (tbl) => tbl.toLowerCase() !== m.shopSettings.toLowerCase() && canQueryTable(tbl)
+      (tbl) =>
+        tbl.toLowerCase() !== m.shopSettings.toLowerCase() &&
+        !(shouldFetchBizParallel && tbl.toLowerCase() === 'businesses') &&
+        canQueryTable(tbl)
     );
 
     const hasCompleteShopInfo = () => {
@@ -5983,18 +7144,23 @@ export async function fetchAllSupabaseData(
       return Boolean(merged.shopName && !isPlaceholderShopLabel(merged.shopName));
     };
 
-    if (!hasCompleteShopInfo()) {
-      for (const altShopTbl of shopCandidates) {
-        const altRows = await safeQueryScopedRows(
-          client,
+    if ((!hasCompleteShopInfo() || !discoveredBusinessId) && shopCandidates.length > 0) {
+      const altShopResults = await Promise.all(
+        shopCandidates.map(async (altShopTbl) => ({
           altShopTbl,
-          [
-            { col: 'user_id', val: effectiveUserId },
-            { col: 'owner_id', val: effectiveUserId },
-            { col: 'id', val: effectiveUserId },
-          ],
-          10
-        );
+          altRows: await safeQueryScopedRows(
+            client,
+            altShopTbl,
+            [
+              { col: 'user_id', val: effectiveUserId },
+              { col: 'owner_id', val: effectiveUserId },
+              { col: 'id', val: effectiveUserId },
+            ],
+            10
+          ),
+        }))
+      );
+      for (const { altShopTbl, altRows } of altShopResults) {
         if (altRows.length > 0) {
           const owned = filterShopRows(altRows);
           if (owned.length > 0) {
@@ -6007,7 +7173,6 @@ export async function fetchAllSupabaseData(
               }
             }
             owned.forEach((r) => collectedShopRows.push({ tbl: altShopTbl, row: r }));
-            if (hasCompleteShopInfo()) break;
           }
         }
       }
@@ -6046,7 +7211,7 @@ export async function fetchAllSupabaseData(
       );
     }
 
-    const activeProductRows = filterByUser(prodRes.data || [], m.products).filter((r) => {
+    const activeProductRows = filterByUser(prodRes.data || [], effectiveProductsTable).filter((r) => {
       if (r.is_deleted === true || r.deleted === true || Boolean(r.deleted_at)) return false;
       if (r.is_active === false || r.active === false) return false;
       const st = String(r.status || '').toLowerCase();
@@ -6054,50 +7219,224 @@ export async function fetchAllSupabaseData(
       return true;
     });
 
+    const rawProductById = new Map<string, Record<string, any>>();
+    activeProductRows.forEach((r) => {
+      if (r && r.id !== undefined && r.id !== null) {
+        rawProductById.set(String(r.id).trim().toLowerCase(), r);
+      }
+    });
+
     let normalizedProducts = activeProductRows.map(normalizeProductRow);
 
-    // Companion stock table fallback — strictly scoped to this user's own products
-    // Excludes `stock_items` / `inventory` history tables to avoid resurrecting sold-out stock
-    const zeroQtyProductIds = normalizedProducts
-      .filter((p) => p.stockQty <= 0 && p.id)
+    // Companion variant / color-stock table enrichment — strictly scoped to this user's own products
+    // Fetches per-color quantities, fills stockQty, AND fills missing RAM/ROM or color IMEIs from variant rows.
+    const needsVariantOrStockIds = normalizedProducts
+      .filter((p) => {
+        if (!p.id) return false;
+        const hasColorStocks = Boolean(p.colorStocks && Object.keys(p.colorStocks).length > 0);
+        const missingSpecs = !p.ram || !p.rom;
+        return p.stockQty <= 0 || !hasColorStocks || missingSpecs;
+      })
       .map((p) => p.id);
-    if (zeroQtyProductIds.length > 0) {
-      const ownedProdSet = new Set(zeroQtyProductIds);
-      const stockTblCandidates = ['stocks', 'product_variants'].filter(
-        (t) => t.toLowerCase() !== m.products.toLowerCase() && canQueryTable(t)
+    if (needsVariantOrStockIds.length > 0 && !coreTimedOut) {
+      const ownedProdSet = new Set(needsVariantOrStockIds.map((id) => String(id).trim().toLowerCase()));
+      const stockTblCandidates = [
+        'product_variants',
+        'stocks',
+        'product_stocks',
+        'color_variants',
+        'product_colors',
+        'stock_variants',
+        'product_specs',
+        'mobile_specs',
+      ].filter((t) => t.toLowerCase() !== m.products.toLowerCase() && canQueryTable(t));
+      const idBatch = needsVariantOrStockIds.slice(0, 300);
+      const effLower = effectiveUserId.toLowerCase();
+      const variantResults = await withTimeoutFallback(
+        Promise.all(
+          stockTblCandidates.map(async (stTbl) => {
+            const stRes = await withTimeoutFallback<any>(
+              Promise.resolve(client.from(stTbl).select('*').in('product_id', idBatch)),
+              3500,
+              { data: [] as any[], error: { message: 'timeout', code: 'TIMEOUT' } }
+            );
+            if (stRes.error) {
+              if (isMissingTableError(stRes.error)) rememberMissingTable(stTbl);
+              return [] as any[];
+            }
+            return stRes.data || [];
+          })
+        ),
+        4500,
+        [] as any[][]
       );
-      for (const stTbl of stockTblCandidates) {
-        const stRes = await client
-          .from(stTbl)
-          .select('*')
-          .in('product_id', zeroQtyProductIds.slice(0, 500));
-        if (stRes.error && isMissingTableError(stRes.error)) {
-          rememberMissingTable(stTbl);
-          continue;
-        }
-        if (!stRes.error && stRes.data && stRes.data.length > 0) {
-          const qtyByProdId = new Map<string, number>();
-          let matchedAny = false;
-          for (const sr of stRes.data) {
-            const ownerVals = [sr.user_id, sr.owner_id, sr.uid, sr.created_by, sr.merchant_id]
+
+      const qtyByProdId = new Map<string, number>();
+      const colorStocksByProdId = new Map<string, Record<string, number>>();
+      const colorKeyLookupByProdId = new Map<string, Map<string, string>>();
+      const ramRomByProdId = new Map<string, { ram: string; rom: string }>();
+      const colorImeisByProdId = new Map<string, Record<string, string[]>>();
+      const firstVariantTableByProdId = new Map<string, string>();
+      let matchedAny = false;
+
+      for (let tblIdx = 0; tblIdx < variantResults.length; tblIdx++) {
+        const rows = variantResults[tblIdx];
+        const tblName = stockTblCandidates[tblIdx] || String(tblIdx);
+        for (const sr of rows) {
+          if (!sr || typeof sr !== 'object') continue;
+          // Skip sold, deleted, returned, or inactive variant/IMEI rows so sold colors are never counted as live stock
+          const rowStatus = String(sr.status ?? '').trim().toLowerCase();
+          if (
+            sr.is_sold === true ||
+            sr.sold === true ||
+            sr.is_active === false ||
+            sr.is_deleted === true ||
+            Boolean(sr.deleted_at) ||
+            rowStatus === 'sold' ||
+            rowStatus === 'deleted' ||
+            rowStatus === 'inactive' ||
+            rowStatus === 'returned'
+          ) {
+            continue;
+          }
+          const ownerVals = [
+            sr.user_id,
+            sr.owner_id,
+            sr.uid,
+            sr.merchant_id,
+            sr.auth_id,
+            sr.auth_user_id,
+            sr.created_by,
+          ]
+            .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
+            .map((v) => String(v).trim().toLowerCase());
+          if (ownerVals.length > 0 && !ownerVals.includes(effLower)) continue;
+          if (ownerVals.length === 0) {
+            const tenantVals = [sr.business_id, sr.businessId, sr.shop_id, sr.shopId, sr.store_id, sr.storeId]
               .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
               .map((v) => String(v).trim().toLowerCase());
-            if (ownerVals.length > 0 && !ownerVals.includes(effectiveUserId.toLowerCase())) {
-              continue;
-            }
-            const pid = String(sr.product_id ?? sr.productId ?? sr.item_id ?? '');
-            if (!pid || !ownedProdSet.has(pid)) continue;
-            const q = pickStockQtyFromRow(sr);
-            qtyByProdId.set(pid, roundStockQty((qtyByProdId.get(pid) || 0) + q));
-            matchedAny = true;
+            if (tenantVals.length > 0 && !tenantVals.some((v) => verifiedTenantIds.has(v))) continue;
           }
-          if (matchedAny) {
-            normalizedProducts = normalizedProducts.map((p) => ({
-              ...p,
-              stockQty: p.stockQty > 0 ? p.stockQty : (qtyByProdId.get(p.id) ?? p.stockQty),
-            }));
+
+          const rawPid = String(sr.product_id ?? sr.productId ?? sr.item_id ?? '').trim();
+          const pidKey = rawPid.toLowerCase();
+          if (!pidKey || !ownedProdSet.has(pidKey)) continue;
+
+          // Prevent double-summing the same product across multiple alias tables (e.g. product_variants + product_colors)
+          const claimedBy = firstVariantTableByProdId.get(pidKey);
+          if (claimedBy && claimedBy !== tblName) continue;
+          if (!claimedBy) firstVariantTableByProdId.set(pidKey, tblName);
+
+          const q = pickStockQtyFromRow(sr);
+          qtyByProdId.set(pidKey, roundStockQty((qtyByProdId.get(pidKey) || 0) + q));
+          matchedAny = true;
+
+          // Extract color label & quantity from variant row
+          const rowColor = String(
+            sr.color ??
+              sr.colour ??
+              sr.color_name ??
+              sr.colorName ??
+              sr.colour_name ??
+              sr.variant_name ??
+              sr.variantName ??
+              sr.name ??
+              ''
+          ).trim();
+          const extractedFromVariant = extractColorStocksFromRow(sr);
+          const mergeColorQty = (clr: string, qtyVal: number) => {
+            const cleanClr = clr.trim();
+            if (!cleanClr) return;
+            let map = colorStocksByProdId.get(pidKey);
+            let kMap = colorKeyLookupByProdId.get(pidKey);
+            if (!map) {
+              map = {};
+              colorStocksByProdId.set(pidKey, map);
+            }
+            if (!kMap) {
+              kMap = new Map<string, string>();
+              colorKeyLookupByProdId.set(pidKey, kMap);
+            }
+            const low = cleanClr.toLowerCase();
+            const existingKey = kMap.get(low);
+            if (existingKey) {
+              map[existingKey] = roundStockQty((map[existingKey] || 0) + qtyVal);
+            } else {
+              kMap.set(low, cleanClr);
+              map[cleanClr] = roundStockQty(qtyVal);
+            }
+          };
+          if (extractedFromVariant) {
+            Object.entries(extractedFromVariant).forEach(([c, v]) => mergeColorQty(c, v));
+          } else if (rowColor) {
+            mergeColorQty(rowColor, q);
+          }
+
+          // Extract RAM/ROM from variant row if missing on parent product
+          const vSpec = extractRamRomFromRow(sr);
+          if (vSpec.ram || vSpec.rom) {
+            const prevSpec = ramRomByProdId.get(pidKey) || { ram: '', rom: '' };
+            ramRomByProdId.set(pidKey, {
+              ram: prevSpec.ram || vSpec.ram,
+              rom: prevSpec.rom || vSpec.rom,
+            });
+          }
+
+          // Extract IMEI/Serial linked to color if present
+          const vImei = String(
+            sr.imei ?? sr.imei_or_serial ?? sr.imei_number ?? sr.serial ?? sr.serial_number ?? ''
+          ).trim();
+          if (vImei && rowColor) {
+            const imeiMap = colorImeisByProdId.get(pidKey) || {};
+            const existingKey = Object.keys(imeiMap).find(
+              (k) => k.trim().toLowerCase() === rowColor.toLowerCase()
+            );
+            const targetKey = existingKey || rowColor;
+            const list = imeiMap[targetKey] || [];
+            if (!list.includes(vImei)) {
+              imeiMap[targetKey] = [...list, vImei];
+            }
+            colorImeisByProdId.set(pidKey, imeiMap);
           }
         }
+      }
+
+      if (matchedAny) {
+        normalizedProducts = normalizedProducts.map((p) => {
+          const pidKey = String(p.id).trim().toLowerCase();
+          const fetchedQty = qtyByProdId.get(pidKey);
+          const fetchedColorStocks = colorStocksByProdId.get(pidKey);
+          const fetchedSpec = ramRomByProdId.get(pidKey);
+          const fetchedImeis = colorImeisByProdId.get(pidKey);
+          const hasExistingColorStocks = Boolean(p.colorStocks && Object.keys(p.colorStocks).length > 0);
+          const nextColorStocks =
+            !hasExistingColorStocks && fetchedColorStocks && Object.keys(fetchedColorStocks).length > 0
+              ? fetchedColorStocks
+              : p.colorStocks;
+          let nextColors = p.colors;
+          if (nextColorStocks && Object.keys(nextColorStocks).length > 0) {
+            const seen = new Set((p.colors || []).map((c) => c.trim().toLowerCase()));
+            const merged = [...(p.colors || [])];
+            for (const ck of Object.keys(nextColorStocks)) {
+              const clean = ck.trim();
+              if (!clean) continue;
+              const low = clean.toLowerCase();
+              if (seen.has(low)) continue;
+              seen.add(low);
+              merged.push(clean);
+            }
+            nextColors = merged;
+          }
+          return {
+            ...p,
+            ram: p.ram || fetchedSpec?.ram || '',
+            rom: p.rom || fetchedSpec?.rom || '',
+            stockQty: p.stockQty > 0 ? p.stockQty : (fetchedQty ?? p.stockQty),
+            colors: nextColors,
+            colorStocks: nextColorStocks,
+            colorImeis: p.colorImeis && Object.keys(p.colorImeis).length > 0 ? p.colorImeis : fetchedImeis,
+          };
+        });
       }
     }
 
@@ -6109,7 +7448,7 @@ export async function fetchAllSupabaseData(
 
     // Lookup ALL owned products (including inactive/deleted) strictly for historical invoice name recovery
     const productById = new Map<string, Product>();
-    filterByUser(prodRes.data || [], m.products)
+    filterByUser(prodRes.data || [], effectiveProductsTable)
       .map(normalizeProductRow)
       .forEach((p) => {
         productById.set(String(p.id).toLowerCase(), p);
@@ -6180,58 +7519,90 @@ export async function fetchAllSupabaseData(
     const purchaseHasItems = (r: any) => extractRawPurchaseItems(r).length > 0;
     if (rawStockInvoices.some((r) => !purchaseHasItems(r)) && ownedPurchaseIds.length > 0) {
       const ownedPurSet = new Set(ownedPurchaseIds);
-      const purChildCandidates = ['purchase_items', 'stock_invoice_items', 'stock_purchase_items'];
-      const purFkCols = ['stock_invoice_id', 'purchase_id', 'invoice_id'];
-      for (const purChildTbl of purChildCandidates) {
-        if (!canQueryTable(purChildTbl)) continue;
-        let loadedPurChild = false;
-        for (const fkCol of purFkCols) {
-          const childCols = discoveredColumnsCache.get(purChildTbl);
-          if (childCols && childCols.size > 0 && !childCols.has(fkCol)) continue;
-          if (missingColumnsCache.get(purChildTbl)?.has(fkCol)) continue;
-          const childRes = await client
-            .from(purChildTbl)
-            .select('*')
-            .in(fkCol, ownedPurchaseIds.slice(0, 500));
-          if (!childRes.error && childRes.data && childRes.data.length > 0) {
-            const grouped = new Map<string, any[]>();
-            childRes.data.forEach((it: any) => {
-              const ownerVals = [it.user_id, it.owner_id, it.uid, it.created_by, it.merchant_id]
-                .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
-                .map((v) => String(v).trim().toLowerCase());
-              if (ownerVals.length > 0 && !ownerVals.includes(effectiveUserId.toLowerCase())) {
-                return;
-              }
-              const pid = String(
-                it[fkCol] ?? it.stock_invoice_id ?? it.purchase_id ?? it.invoice_id ?? ''
-              );
-              if (!pid || !ownedPurSet.has(pid)) return;
-              const arr = grouped.get(pid) || [];
-              arr.push(it);
-              grouped.set(pid, arr);
-            });
-            rawStockInvoices = rawStockInvoices.map((r) => {
-              if (purchaseHasItems(r)) return r;
-              const matched = grouped.get(String(r.id));
-              return matched && matched.length > 0 ? { ...r, items: matched } : r;
-            });
-            loadedPurChild = true;
-            break;
+      const purChildCandidates = [
+        'purchase_items',
+        'stock_invoice_items',
+        'stock_purchase_items',
+        'stock_entry_items',
+      ].filter((t) => canQueryTable(t));
+      const purFkCols = ['stock_invoice_id', 'purchase_id', 'invoice_id', 'stock_entry_id'];
+      const purChildResults =
+        purChildCandidates.length > 0
+          ? await withTimeoutFallback(
+              Promise.all(
+                purChildCandidates.map(async (purChildTbl) => {
+                  const childCols = discoveredColumnsCache.get(purChildTbl);
+                  for (const fkCol of purFkCols) {
+                    if (childCols && childCols.size > 0 && !childCols.has(fkCol)) continue;
+                    if (missingColumnsCache.get(purChildTbl)?.has(fkCol)) continue;
+                    const childRes = await withTimeoutFallback<any>(
+                      Promise.resolve(
+                        client
+                          .from(purChildTbl)
+                          .select('*')
+                          .in(fkCol, ownedPurchaseIds.slice(0, 500))
+                      ),
+                      2200,
+                      { data: [] as any[], error: { message: 'timeout', code: 'TIMEOUT' } }
+                    );
+                    if (!childRes.error && childRes.data && childRes.data.length > 0) {
+                      cacheRowsCols(purChildTbl, childRes.data);
+                      return { fkCol, rows: childRes.data };
+                    }
+                    if (childRes.error) {
+                      if (isMissingTableError(childRes.error)) {
+                        rememberMissingTable(purChildTbl);
+                        return null;
+                      }
+                      const missingCol = extractMissingColumnFromError(
+                        childRes.error.message || ''
+                      );
+                      if (missingCol) {
+                        rememberMissingColumn(purChildTbl, missingCol);
+                        continue;
+                      }
+                      return null;
+                    }
+                    return null;
+                  }
+                  return null;
+                })
+              ),
+              3000,
+              [] as Array<{ fkCol: string; rows: any[] } | null>
+            )
+          : [];
+      const groupedPur = new Map<string, any[]>();
+      for (const entry of purChildResults) {
+        if (!entry) continue;
+        const { fkCol, rows } = entry;
+        rows.forEach((it: any) => {
+          const ownerVals = [it.user_id, it.owner_id, it.uid, it.created_by, it.merchant_id]
+            .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
+            .map((v) => String(v).trim().toLowerCase());
+          if (ownerVals.length > 0 && !ownerVals.includes(effectiveUserId.toLowerCase())) {
+            return;
           }
-          if (childRes.error) {
-            if (isMissingTableError(childRes.error)) {
-              rememberMissingTable(purChildTbl);
-              break;
-            }
-            const missingCol = extractMissingColumnFromError(childRes.error.message || '');
-            if (missingCol) {
-              rememberMissingColumn(purChildTbl, missingCol);
-              continue;
-            }
-            break;
-          }
-        }
-        if (loadedPurChild && rawStockInvoices.every(purchaseHasItems)) break;
+          const pid = String(
+            it[fkCol] ??
+              it.stock_invoice_id ??
+              it.purchase_id ??
+              it.invoice_id ??
+              it.stock_entry_id ??
+              ''
+          );
+          if (!pid || !ownedPurSet.has(pid)) return;
+          const arr = groupedPur.get(pid) || [];
+          arr.push(it);
+          groupedPur.set(pid, arr);
+        });
+      }
+      if (groupedPur.size > 0) {
+        rawStockInvoices = rawStockInvoices.map((r) => {
+          if (purchaseHasItems(r)) return r;
+          const matched = groupedPur.get(String(r.id));
+          return matched && matched.length > 0 ? { ...r, items: matched } : r;
+        });
       }
     }
 
@@ -6392,6 +7763,10 @@ export async function fetchAllSupabaseData(
             model: it.model || prod.model,
             sku: it.sku || prod.sku || '',
             color: it.color || (prod.colors || []).filter(Boolean).join(', '),
+            colorStocks:
+              it.colorStocks && Object.keys(it.colorStocks).length > 0
+                ? it.colorStocks
+                : prod.colorStocks,
             ram: it.ram || prod.ram || '',
             rom: it.rom || prod.rom || '',
             imeiOrSerial: it.imeiOrSerial || prod.imeiOrSerial || '',
@@ -6428,6 +7803,7 @@ export async function fetchAllSupabaseData(
 
         return {
           ...inv,
+          purchaseDate: toLocalISODate(inv.purchaseDate || inv.createdAt),
           items: enrichedItems,
           subtotal: nextSubtotal,
           totalAmount: nextTotalAmount,
@@ -6441,17 +7817,163 @@ export async function fetchAllSupabaseData(
         return (new Date(b.createdAt).getTime() || 0) - (new Date(a.createdAt).getTime() || 0);
       });
 
+    // Fallback: include stock invoice entries for mobile-app products that were entered directly
+    // into `products` without a separate row in `stock_invoices` / purchase tables.
+    const invoicedProdIds = new Set<string>();
+    sortedStockInvoices.forEach((inv) => {
+      inv.items.forEach((it) => {
+        if (it.productId) {
+          invoicedProdIds.add(String(it.productId).trim().toLowerCase());
+        }
+        const matched = findProductForPurchaseItem(it);
+        if (matched?.id) {
+          invoicedProdIds.add(String(matched.id).trim().toLowerCase());
+        }
+      });
+    });
+
+    const fallbackProductInvoices: StockInvoice[] = [];
+    sortedProducts.forEach((p) => {
+      const pid = String(p.id || '').trim().toLowerCase();
+      if (!pid || invoicedProdIds.has(pid)) return;
+      const origQty = originalQtyByProdId.get(pid) || 0;
+      if (origQty <= 0) return;
+
+      const rawProd = rawProductById.get(pid);
+      const unitBuy = roundMoney(Math.max(0, Number(p.purchasePrice) || 0));
+      const totalAmount = roundMoney(unitBuy * origQty);
+      const purchaseDate = toLocalISODate(p.entryDate || p.createdAt);
+      const dateCompact = purchaseDate.replace(/-/g, '').slice(2);
+      const shortId = String(p.id).replace(/-/g, '').slice(0, 5).toUpperCase();
+      const rawInvNo = String(
+        rawProd?.invoice_no ??
+          rawProd?.invoiceNo ??
+          rawProd?.invoice_number ??
+          rawProd?.purchase_no ??
+          rawProd?.bill_no ??
+          ''
+      ).trim();
+      const supplierName = String(
+        rawProd?.supplier_name ??
+          rawProd?.supplierName ??
+          rawProd?.supplier ??
+          rawProd?.vendor_name ??
+          rawProd?.vendor ??
+          rawProd?.party_name ??
+          'সরাসরি স্টক এন্ট্রি'
+      ).trim();
+      const supplierPhone = String(
+        rawProd?.supplier_phone ?? rawProd?.supplierPhone ?? rawProd?.vendor_phone ?? ''
+      ).trim();
+      const supplierAddress = String(
+        rawProd?.supplier_address ?? rawProd?.supplierAddress ?? rawProd?.vendor_address ?? ''
+      ).trim();
+      const paymentMethod =
+        (String(rawProd?.payment_method ?? rawProd?.paymentMethod ?? 'CASH').toUpperCase() as any) ||
+        'CASH';
+
+      fallbackProductInvoices.push({
+        id: `auto-entry-${p.id}`,
+        invoiceNo: rawInvNo || `STK-${dateCompact}-${shortId}`,
+        purchaseDate,
+        createdAt:
+          p.createdAt || (purchaseDate ? `${purchaseDate}T00:00:00.000Z` : new Date().toISOString()),
+        supplierName: supplierName || 'সরাসরি স্টক এন্ট্রি',
+        supplierPhone,
+        supplierAddress,
+        items: [
+          {
+            id: `auto-item-${p.id}`,
+            productId: p.id,
+            productName: p.name || 'Product',
+            sku: p.sku || '',
+            brand: p.brand || '',
+            model: p.model || '',
+            color: (p.colors || []).filter(Boolean).join(', '),
+            colorStocks: p.colorStocks,
+            ram: p.ram || '',
+            rom: p.rom || '',
+            imeiOrSerial: p.imeiOrSerial || '',
+            unit: p.unit || 'piece',
+            qty: origQty,
+            unitPrice: unitBuy,
+            totalPrice: totalAmount,
+          },
+        ],
+        subtotal: totalAmount,
+        discount: 0,
+        totalAmount,
+        paidAmount: totalAmount,
+        dueAmount: 0,
+        paymentStatus: 'paid',
+        paymentMethod,
+        notes: p.notes || '',
+      });
+    });
+
+    const combinedStockInvoices = [...sortedStockInvoices, ...fallbackProductInvoices].sort(
+      (a, b) => {
+        if (b.purchaseDate !== a.purchaseDate) return b.purchaseDate.localeCompare(a.purchaseDate);
+        return (new Date(b.createdAt).getTime() || 0) - (new Date(a.createdAt).getTime() || 0);
+      }
+    );
+
+    // Cross-enrich missing product RAM/ROM from linked stock & sale invoice items
+    const ramRomFromInvoices = new Map<string, { ram: string; rom: string }>();
+    const recordSpec = (pidRaw: unknown, sourceObj: Record<string, any>) => {
+      const pidKey = String(pidRaw || '').trim().toLowerCase();
+      if (!pidKey) return;
+      const spec = extractRamRomFromRow(sourceObj);
+      if (!spec.ram && !spec.rom) return;
+      const prev = ramRomFromInvoices.get(pidKey) || { ram: '', rom: '' };
+      ramRomFromInvoices.set(pidKey, {
+        ram: prev.ram || spec.ram,
+        rom: prev.rom || spec.rom,
+      });
+    };
+    combinedStockInvoices.forEach((inv) => {
+      inv.items.forEach((it) => {
+        recordSpec(it.productId, it as Record<string, any>);
+      });
+    });
+    sortedInvoices.forEach((inv) => {
+      inv.items.forEach((it) => {
+        recordSpec(it.productId, it as Record<string, any>);
+      });
+    });
+    const enrichedProducts = sortedProducts.map((p) => {
+      if (p.ram && p.rom) return p;
+      const found = ramRomFromInvoices.get(String(p.id).trim().toLowerCase());
+      if (!found) return p;
+      return {
+        ...p,
+        ram: p.ram || found.ram,
+        rom: p.rom || found.rom,
+      };
+    });
+    const finalProducts = reconcileProductColorStocksWithSales(enrichedProducts, sortedInvoices);
+
     return {
-      products: sortedProducts,
+      products: finalProducts,
       invoices: sortedInvoices,
       customers: filterByUser(custRes.data || [], effectiveCustomersTable).map(normalizeCustomerRow),
       salesmen: smRes.error ? [] : filterByUser(smRes.data || [], m.salesmen).map(normalizeSalesmanRow),
       expenses: sortedExpenses,
-      stockInvoices: sortedStockInvoices,
+      stockInvoices: combinedStockInvoices,
       shopSettings: mergedShopSettings,
       businessId: discoveredBusinessId || undefined,
       warnings: errors,
       missingOptionalTables,
+      failedTables: {
+        products: Boolean(prodRes.error),
+        sales: Boolean(saleRes.error && collectedSalesRows.length === 0),
+        customers: Boolean(custRes.error),
+        salesmen: Boolean(smRes.error && !isOptionalTableError(smRes.error)),
+        expenses: Boolean(expRes.error && !isOptionalTableError(expRes.error)),
+        stockInvoices: Boolean(
+          stockInvRes.error && !anyPurchaseTableOk && !isOptionalTableError(stockInvRes.error)
+        ),
+      },
     };
   })();
 
@@ -6598,6 +8120,137 @@ export async function completeSaleInSupabase(
                 tableMissing = true;
                 break;
               }
+            }
+          }
+          if (wroteAny && !tableMissing) break;
+        }
+        return { error: null };
+      })()
+    );
+  }
+
+  const results = await Promise.all(followUps);
+  const firstErr = results.find((r) => r?.error)?.error?.message;
+  return { error: firstErr || null };
+}
+
+export async function updateSaleInSupabase(
+  client: SupabaseClient,
+  config: SupabaseConfig,
+  invoice: SaleInvoice,
+  updatedProducts: Product[],
+  customerToSync: Customer | null,
+  userId?: string,
+  businessId?: string
+): Promise<{ error: string | null }> {
+  const m = { ...DEFAULT_TABLE_MAPPING, ...(config.tableMapping || {}) };
+  const saleUuid = ensureUuid(invoice.id);
+  const saleRes = await smartUpsertRow(
+    client,
+    m.sales,
+    toSaleRow({ ...invoice, id: saleUuid }, userId, businessId, m.sales)
+  );
+  if (saleRes.error) {
+    return { error: `Sales update: ${saleRes.error.message}` };
+  }
+
+  const followUps: Promise<any>[] = [];
+
+  updatedProducts.forEach((up) => {
+    followUps.push(
+      fastUpdateStockQty(client, m.products, up.id, up.stockQty, userId).then((res) => {
+        if (res.error) {
+          return smartUpsertRow(
+            client,
+            m.products,
+            toProductRow(up, userId, businessId, m.products)
+          );
+        }
+        return res;
+      })
+    );
+  });
+
+  if (customerToSync) {
+    followUps.push(
+      smartUpsertRow(
+        client,
+        m.customers,
+        toCustomerRow(customerToSync, userId, businessId)
+      )
+    );
+  }
+
+  const childItemTables = [
+    { tbl: 'sale_items', fkCol: 'sale_id' },
+    { tbl: 'invoice_items', fkCol: 'invoice_id' },
+    { tbl: 'order_items', fkCol: 'order_id' },
+  ].filter(
+    ({ tbl }) => tbl.toLowerCase() !== m.sales.toLowerCase() && canQueryTable(tbl)
+  );
+  if (childItemTables.length > 0) {
+    const effectiveBiz = isUuid(businessId) ? businessId : resolvedBusinessIdCache;
+    followUps.push(
+      (async () => {
+        for (const { tbl, fkCol } of childItemTables) {
+          const childCols = discoveredColumnsCache.get(tbl);
+          const fk =
+            childCols && childCols.size > 0
+              ? ['sale_id', 'sales_id', 'invoice_id', 'order_id', 'bill_id'].find((c) => childCols.has(c)) || fkCol
+              : fkCol;
+          try {
+            let delQ = client.from(tbl).delete().eq(fk, saleUuid);
+            if (isUuid(userId)) delQ = delQ.eq('user_id', userId);
+            const delRes = await delQ;
+            if (delRes.error && isMissingTableError(delRes.error)) {
+              rememberMissingTable(tbl);
+              continue;
+            }
+          } catch {
+            // ignore delete error if table/column differs
+          }
+          let wroteAny = false;
+          let tableMissing = false;
+          for (const it of invoice.items) {
+            const cleanName = String(it.name || '').trim();
+            const qty = roundStockQty(Number(it.qty) || 0);
+            const unitPrice = roundMoney(Number(it.unitPrice) || 0);
+            const purchasePrice = roundMoney(Number(it.purchasePrice) || 0);
+            const totalPrice = roundMoney(it.totalPrice > 0 ? it.totalPrice : unitPrice * qty);
+            const childRow: Record<string, any> = {
+              id: ensureUuid(it.id),
+              [fk]: saleUuid,
+              product_id: isUuid(it.productId) ? it.productId : null,
+              name: cleanName,
+              product_name: cleanName,
+              productName: cleanName,
+              item_name: cleanName,
+              title: cleanName,
+              variant: it.variant || '',
+              qty,
+              quantity: qty,
+              unit: it.unit || 'piece',
+              unit_price: unitPrice,
+              selling_price: unitPrice,
+              price: unitPrice,
+              purchase_price: purchasePrice,
+              cost_price: purchasePrice,
+              total_price: totalPrice,
+              subtotal: totalPrice,
+              line_total: totalPrice,
+              total: totalPrice,
+            };
+            if (userId) childRow.user_id = userId;
+            if (effectiveBiz) childRow.business_id = effectiveBiz;
+            const res = await smartUpsertRow(client, tbl, childRow).catch((err) => ({
+              error: { message: String(err?.message || err || '') },
+            }));
+            if (!res.error) {
+              wroteAny = true;
+            } else if (isMissingTableError(res.error)) {
+              rememberMissingTable(tbl);
+              tableMissing = true;
+              break;
             }
           }
           if (wroteAny && !tableMissing) break;

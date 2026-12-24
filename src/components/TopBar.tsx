@@ -1,7 +1,7 @@
 import React from 'react';
-import { Menu, Languages, Settings, Home, RefreshCw } from 'lucide-react';
+import { Menu, Languages, Settings, Home, RefreshCw, Bell } from 'lucide-react';
 import { Language, NavTab, ShopSettings } from '../types';
-import { TEXT } from '../data/translations';
+import { TEXT, formatCount } from '../data/translations';
 
 interface TopBarProps {
   activeTab: NavTab;
@@ -13,6 +13,8 @@ interface TopBarProps {
   isSyncing: boolean;
   onSyncNow: () => void;
   shopSettings: ShopSettings;
+  unreadNotifications: number;
+  onOpenNotifications: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -25,6 +27,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   isSyncing,
   onSyncNow,
   shopSettings,
+  unreadNotifications,
+  onOpenNotifications,
 }) => {
   const t = TEXT[lang];
 
@@ -44,6 +48,7 @@ export const TopBar: React.FC<TopBarProps> = ({
     customers: t.customers,
     'due-list': t.dueList,
     'cash-account': t.cashAccount,
+    notifications: lang === 'bn' ? 'নোটিফিকেশন' : 'Notifications',
     settings: t.settings,
   };
 
@@ -104,6 +109,25 @@ export const TopBar: React.FC<TopBarProps> = ({
             <span>{t.home}</span>
           </button>
         )}
+
+        <button
+          type="button"
+          onClick={onOpenNotifications}
+          className={`relative w-9 h-9 rounded-full flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+            activeTab === 'notifications'
+              ? 'bg-white text-[#8C0D18] shadow-xs'
+              : 'bg-white/15 hover:bg-white/25 text-white'
+          }`}
+          aria-label={lang === 'bn' ? 'নোটিফিকেশন' : 'Notifications'}
+          title={lang === 'bn' ? 'নোটিফিকেশন' : 'Notifications'}
+        >
+          <Bell className="w-4 h-4" />
+          {unreadNotifications > 0 && (
+            <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-amber-300 text-[#1F1214] text-[10px] font-extrabold font-mono-num flex items-center justify-center leading-none border-2 border-[#8C0D18] shadow-xs">
+              {unreadNotifications > 99 ? '99+' : formatCount(unreadNotifications, lang)}
+            </span>
+          )}
+        </button>
 
         <button
           type="button"

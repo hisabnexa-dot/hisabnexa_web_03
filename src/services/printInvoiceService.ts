@@ -1,4 +1,4 @@
-import { Expense, Language, SaleInvoice, ShopSettings, StockInvoice } from '../types';
+import { Expense, Language, Product, SaleInvoice, ShopSettings, StockInvoice } from '../types';
 import {
   formatCount,
   formatDisplayDate,
@@ -9,6 +9,11 @@ import {
   roundStockQty,
   toBnDigits,
 } from '../data/translations';
+import {
+  extractInvoiceItemDetails,
+  getStockInvoiceCornerSkus,
+  getStockItemColorEntries,
+} from '../utils/productDisplay';
 
 export const PRINT_FALLBACK_EVENT = 'hn-print-blocked';
 
@@ -395,7 +400,8 @@ export function printSaleInvoice(
   invoice: SaleInvoice,
   shopSettings: ShopSettings,
   displayLang: Language,
-  a4Mode = true
+  a4Mode = true,
+  products: Product[] = []
 ): boolean {
   const isEn = displayLang === 'en';
   const totalQty = roundStockQty(invoice.items.reduce((s, it) => s + Number(it.qty || 0), 0));
@@ -406,16 +412,30 @@ export function printSaleInvoice(
 
   const rowsHtml = invoice.items
     .map((it, idx) => {
-      const subParts = [it.brand, it.model, it.variant].filter(Boolean).join(' · ');
+      const linkedProduct = it.productId
+        ? products.find((p) => p.id === it.productId) || null
+        : null;
+      const details = extractInvoiceItemDetails(it, linkedProduct);
+      const ramRomLine = [
+        details.ramLabel ? `${isEn ? 'RAM' : 'র‍্যাম'}: ${details.ramLabel}` : '',
+        details.romLabel ? `${isEn ? 'ROM' : 'রোম'}: ${details.romLabel}` : '',
+        ...details.extraMeta,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      const colorLine = details.colorLabel
+        ? `${isEn ? 'Color' : 'কালার'}: ${details.colorLabel}`
+        : '';
       return `<tr>
-        <td class="sl num">${isEn ? idx + 1 : toBnDigits(idx + 1)}</td>
-        <td>
-          <div class="item-name">${escapeHtml(it.name)}</div>
-          ${subParts ? `<div class="item-sub">${escapeHtml(subParts)}</div>` : ''}
+        <td class="sl num" style="vertical-align:top">${isEn ? idx + 1 : toBnDigits(idx + 1)}</td>
+        <td style="vertical-align:top">
+          <div class="item-name">${escapeHtml(details.displayName)}</div>
+          ${ramRomLine ? `<div class="item-sub">${escapeHtml(ramRomLine)}</div>` : ''}
+          ${colorLine ? `<div class="item-sub" style="color:#8C0D18;font-weight:600">${escapeHtml(colorLine)}</div>` : ''}
         </td>
-        <td class="center num">${escapeHtml(formatCount(it.qty, displayLang))} ${escapeHtml(formatUnitLabel(it.unit, displayLang))}</td>
-        <td class="right num">${escapeHtml(formatMoney(it.unitPrice, displayLang))}</td>
-        <td class="right num"><strong>${escapeHtml(formatMoney(it.totalPrice, displayLang))}</strong></td>
+        <td class="center num" style="vertical-align:top">${escapeHtml(formatCount(it.qty, displayLang))} ${escapeHtml(formatUnitLabel(it.unit, displayLang))}</td>
+        <td class="right num" style="vertical-align:top">${escapeHtml(formatMoney(it.unitPrice, displayLang))}</td>
+        <td class="right num" style="vertical-align:top"><strong>${escapeHtml(formatMoney(it.totalPrice, displayLang))}</strong></td>
       </tr>`;
     })
     .join('');
@@ -489,10 +509,12 @@ export function printStockInvoice(
   invoice: StockInvoice,
   shopSettings: ShopSettings,
   displayLang: Language,
-  a4Mode = true
+  a4Mode = true,
+  products: Product[] = []
 ): boolean {
   const isEn = displayLang === 'en';
   const totalQty = roundStockQty(invoice.items.reduce((s, it) => s + Number(it.qty || 0), 0));
+  const cornerSkus = getStockInvoiceCornerSkus(invoice, products);
   const statusLabel = {
     paid: isEn ? 'Paid' : 'পরিশোধিত',
     partial: isEn ? 'Partial' : 'আংশিক পরিশোধ',
@@ -505,23 +527,35 @@ export function printStockInvoice(
 
   const rowsHtml = invoice.items
     .map((it, idx) => {
-      const details = [
-        it.brand,
-        it.model,
-        it.color ? `${isEn ? 'Color' : 'কালার'}: ${it.color}` : '',
-        it.ram || it.rom ? [it.ram, it.rom].filter(Boolean).join('/') : '',
+      const linkedProduct = products.find((p) => p.id === it.productId) || null;
+      const d = extractInvoiceItemDetails(it, linkedProduct);
+      const ramRom = [
+        d.ramLabel ? `${isEn ? 'RAM' : 'র‍্যাম'}: ${d.ramLabel}` : '',
+        d.romLabel ? `${isEn ? 'ROM' : 'রোম'}: ${d.romLabel}` : '',
         it.imeiOrSerial ? `IMEI/SN: ${it.imeiOrSerial}` : '',
-        it.sku ? `SKU: ${it.sku}` : '',
       ]
         .filter(Boolean)
         .join(' · ');
+      const unitLbl = formatUnitLabel(it.unit, displayLang);
+      const colorEntries = getStockItemColorEntries(it, linkedProduct);
+      const colorLinesHtml = colorEntries
+        .map((entry, cIdx) => {
+          const numLbl = isEn ? `${cIdx + 1}.` : `${toBnDigits(cIdx + 1)}.`;
+          const qtyPart =
+            entry.qty !== undefined
+              ? ` - ${formatCount(entry.qty, displayLang)} ${unitLbl}`
+              : '';
+          return `<div style="font-size:11px;font-weight:600;color:#3B2A2C;margin-top:2px;"><span style="color:#8C0D18;font-weight:700;">${escapeHtml(numLbl)}</span> ${escapeHtml(entry.color)}${escapeHtml(qtyPart)}</div>`;
+        })
+        .join('');
       return `<tr>
         <td class="sl num">${isEn ? idx + 1 : toBnDigits(idx + 1)}</td>
         <td>
-          <div class="item-name">${escapeHtml(it.productName)}</div>
-          ${details ? `<div class="item-sub">${escapeHtml(details)}</div>` : ''}
+          <div class="item-name">${escapeHtml(d.displayName)}</div>
+          ${ramRom ? `<div class="item-sub">${escapeHtml(ramRom)}</div>` : ''}
+          ${colorLinesHtml}
         </td>
-        <td class="center num">${escapeHtml(formatCount(it.qty, displayLang))} ${escapeHtml(formatUnitLabel(it.unit, displayLang))}</td>
+        <td class="center num">${escapeHtml(formatCount(it.qty, displayLang))} ${escapeHtml(unitLbl)}</td>
         <td class="right num">${escapeHtml(formatMoney(it.unitPrice, displayLang))}</td>
         <td class="right num"><strong>${escapeHtml(formatMoney(it.totalPrice, displayLang))}</strong></td>
       </tr>`;
@@ -542,6 +576,7 @@ export function printStockInvoice(
           <div class="right">
             <span class="pill" style="margin-top:0;margin-bottom:4px">${isEn ? 'STOCK PURCHASE INVOICE' : 'স্টক ক্রয় ইনভয়েস'}</span>
             <div class="meta-label" style="margin-top:4px">${isEn ? 'Status' : 'অবস্থা'}: <strong style="color:${invoice.dueAmount <= 0 ? '#15803D' : invoice.paidAmount > 0 ? '#B45309' : '#DC2626'}">${escapeHtml(statusLabel)}</strong></div>
+            ${cornerSkus.length > 0 ? `<div style="margin-top:4px;font-size:10.5px;font-weight:700;color:#4B393B;background:#FAF5F5;border:1px solid #E7D7D8;border-radius:4px;padding:1px 6px;display:inline-block;">SKU: ${escapeHtml(cornerSkus.join(', '))}</div>` : ''}
           </div>
         </div>
         <div class="meta-grid">

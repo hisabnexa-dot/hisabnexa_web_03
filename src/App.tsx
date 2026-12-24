@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, CheckCircle2, FileText, Loader2, Package, Printer, X } from 'lucide-react';
 import {
   ActiveSession,
+  AppNotification,
   CashTransaction,
   Customer,
   Expense,
@@ -62,6 +63,7 @@ import {
   toSaleRow,
   toSalesmanRow,
   toStockInvoiceRow,
+  updateSaleInSupabase,
 } from './services/supabaseService';
 import { AuthView } from './components/AuthView';
 import { Sidebar } from './components/Sidebar';
@@ -80,6 +82,8 @@ import { CustomersView } from './components/CustomersView';
 import { DueListView, CollectDuePayload } from './components/DueListView';
 import { CashAccountView } from './components/CashAccountView';
 import { SalesmenView } from './components/SalesmenView';
+import { NotificationsView } from './components/NotificationsView';
+import { NotificationDetailModal } from './components/NotificationDetailModal';
 import { SettingsView } from './components/SettingsView';
 import { AddProductModal } from './components/AddProductModal';
 import { StockPurchaseModal } from './components/StockPurchaseModal';
@@ -89,6 +93,7 @@ import { RoleSwitchModal } from './components/RoleSwitchModal';
 import { PrintFallbackModal } from './components/PrintFallbackModal';
 import { ManualSaleModal } from './components/ManualSaleModal';
 import { AddDueModal, NewDueInput } from './components/AddDueModal';
+import { EditInvoiceModal } from './components/EditInvoiceModal';
 import { printSaleInvoice, printStockInvoice } from './services/printInvoiceService';
 import { applyTheme, getSavedTheme, ThemeId } from './utils/theme';
 import {
@@ -96,6 +101,33 @@ import {
   getSessionPermissions,
   resolvePermissions,
 } from './utils/permissions';
+import {
+  adjustProductColorStocks,
+  mergeProductColorImeis,
+  mergeProductColorStocks,
+  removeProductColorImeis,
+  removeProductColorStocks,
+  saveProductColorImeis,
+  saveProductColorStocks,
+} from './utils/productDisplay';
+
+const sortNotificationsNewestFirst = (list: AppNotification[]): AppNotification[] =>
+  [...list].sort((a, b) => {
+    const tb = new Date(b.timestamp).getTime();
+    const ta = new Date(a.timestamp).getTime();
+    return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+  });
+
+const pickNotificationTimestamp = (sourceIso: string | undefined, nowIso: string): string => {
+  if (!sourceIso) return nowIso;
+  const srcMs = new Date(sourceIso).getTime();
+  const nowMs = new Date(nowIso).getTime();
+  if (!Number.isFinite(srcMs)) return nowIso;
+  // Stamp arrival time when a newly synced notification comes from an older record (>2 min ago)
+  // so newest notifications always stay at the very top and older ones at the bottom.
+  if (nowMs - srcMs > 2 * 60 * 1000) return nowIso;
+  return sourceIso;
+};
 
 const STORAGE_KEYS = {
   lang: 'hisabnexa_lang',
@@ -302,6 +334,7 @@ export default function App() {
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [stockPurchaseOpen, setStockPurchaseOpen] = useState(false);
   const [activeInvoice, setActiveInvoice] = useState<SaleInvoice | null>(null);
+  const [editingInvoice, setEditingInvoice] = useState<SaleInvoice | null>(null);
   const [activeStockInvoice, setActiveStockInvoice] = useState<StockInvoice | null>(null);
   const [roleModalOpen, setRoleModalOpen] = useState(false);
   const [manualSaleOpen, setManualSaleOpen] = useState(false);
@@ -320,13 +353,42 @@ export default function App() {
     invoice: StockInvoice;
     summaryText: string;
   } | null>(null);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [notifPopup, setNotifPopup] = useState<{
+    expense: Expense | null;
+    notification: AppNotification | null;
+    detailsLabel?: string;
+    detailsTab?: NavTab;
+  } | null>(null);
 
   const lastLocalWriteRef = useRef<number>(0);
   const seenInvoiceIdsRef = useRef<Set<string>>(new Set());
+  const hasSeededInvoiceIdsRef = useRef<string | null>(null);
+  const hasSeededProductsRef = useRef<string | null>(null);
+  const hasSeededExpensesRef = useRef<string | null>(null);
+  const prevProductsMapRef = useRef<Map<string, Product>>(new Map());
+  const prevExpensesIdsRef = useRef<Set<string>>(new Set());
+  const notificationsKeyRef = useRef<string | null>(null);
+  const activeTabRef = useRef<NavTab>(activeTab);
   const activeSyncUserIdRef = useRef<string | null>(session?.userId || null);
+  const liveRecordCountRef = useRef<number>(0);
+  const silentTimeoutRetryUidRef = useRef<string | null>(null);
+  const silentRetryTimerRef = useRef<number | null>(null);
+  const hydratedCacheUidRef = useRef<string | null>(null);
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
   useEffect(() => {
     activeSyncUserIdRef.current = session?.userId || null;
   }, [session?.userId]);
+  useEffect(() => {
+    liveRecordCountRef.current =
+      products.length +
+      invoices.length +
+      customers.length +
+      stockInvoices.length +
+      expenses.length;
+  }, [products.length, invoices.length, customers.length, stockInvoices.length, expenses.length]);
 
   const makeStockInvoiceNo = () => {
     const d = new Date();
@@ -393,6 +455,68 @@ export default function App() {
     setCashTransactions(readStorage<CashTransaction[]>(cashTxStorageKey, []));
   }, [supabaseConfig.enabled, cashTxStorageKey]);
 
+  // Per-account notifications persistence (capped at 100 entries)
+  const notificationsStorageKey = `hisabnexa_notifications_${session?.userId || 'default'}`;
+
+  useEffect(() => {
+    if (notificationsKeyRef.current === notificationsStorageKey) return;
+    notificationsKeyRef.current = notificationsStorageKey;
+    const saved = readStorage<AppNotification[]>(notificationsStorageKey, []);
+    setNotifications(
+      Array.isArray(saved) ? sortNotificationsNewestFirst(saved).slice(0, 100) : []
+    );
+  }, [notificationsStorageKey]);
+
+  const pushNotifications = useCallback(
+    (items: AppNotification[]) => {
+      if (!items.length) return;
+      const autoMarkRead = activeTabRef.current === 'notifications';
+      setNotifications((prev) => {
+        const existingIds = new Set(prev.map((n) => n.id));
+        const fresh = items
+          .filter((item) => item.id && !existingIds.has(item.id))
+          .map((item) => (autoMarkRead ? { ...item, read: true } : item));
+        if (!fresh.length) return prev;
+        const merged = sortNotificationsNewestFirst([...fresh, ...prev]).slice(0, 100);
+        try {
+          localStorage.setItem(notificationsStorageKey, JSON.stringify(merged));
+        } catch {
+          // ignore storage errors
+        }
+        return merged;
+      });
+    },
+    [notificationsStorageKey]
+  );
+
+  const handleOpenNotifications = useCallback(() => {
+    setNotifications((prev) => {
+      if (!prev.some((n) => !n.read)) return prev;
+      const next = prev.map((n) => (n.read ? n : { ...n, read: true }));
+      try {
+        localStorage.setItem(notificationsStorageKey, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+    setActiveTab('notifications');
+  }, [notificationsStorageKey]);
+
+  const handleClearNotifications = useCallback(() => {
+    setNotifications([]);
+    try {
+      localStorage.removeItem(notificationsStorageKey);
+    } catch {
+      // ignore storage errors
+    }
+  }, [notificationsStorageKey]);
+
+  const unreadNotificationCount = useMemo(
+    () => notifications.filter((n) => !n.read).length,
+    [notifications]
+  );
+
   useEffect(() => {
     if (!supabaseConfig.enabled || !cashTxStorageKey) return;
     if (loadedCashKeyRef.current !== cashTxStorageKey) return;
@@ -403,6 +527,45 @@ export default function App() {
     }
   }, [supabaseConfig.enabled, cashTxStorageKey, cashTransactions]);
 
+  // Per-account snapshot cache (isolated strictly by session.userId, wiped on sign-out)
+  // Lets returning users see their last synced data immediately while live Supabase sync completes.
+  const acctCacheKey = session?.userId ? `hn_acct_cache_${session.userId}` : null;
+  useEffect(() => {
+    if (!supabaseConfig.enabled || !acctCacheKey || !session?.userId) {
+      hydratedCacheUidRef.current = null;
+      return;
+    }
+    if (hydratedCacheUidRef.current === acctCacheKey) return;
+    hydratedCacheUidRef.current = acctCacheKey;
+    try {
+      const raw = localStorage.getItem(acctCacheKey);
+      if (!raw) return;
+      const snap = JSON.parse(raw);
+      if (!snap || snap.uid !== session.userId) return;
+      if (liveRecordCountRef.current > 0) return;
+      const hasAny =
+        (Array.isArray(snap.products) && snap.products.length > 0) ||
+        (Array.isArray(snap.invoices) && snap.invoices.length > 0) ||
+        (Array.isArray(snap.customers) && snap.customers.length > 0) ||
+        (Array.isArray(snap.stockInvoices) && snap.stockInvoices.length > 0) ||
+        (Array.isArray(snap.expenses) && snap.expenses.length > 0);
+      if (!hasAny) return;
+      if (Array.isArray(snap.products)) {
+        setProducts(mergeProductColorImeis(mergeProductColorStocks(snap.products, session.userId), session.userId));
+      }
+      if (Array.isArray(snap.invoices)) setInvoices(snap.invoices);
+      if (Array.isArray(snap.customers)) setCustomers(snap.customers);
+      if (Array.isArray(snap.salesmen)) setSalesmen(mergeSalesmanMetaList(snap.salesmen, session.userId));
+      if (Array.isArray(snap.expenses)) setExpenses(snap.expenses);
+      if (Array.isArray(snap.stockInvoices)) setStockInvoices(snap.stockInvoices);
+      if (snap.shopSettings && typeof snap.shopSettings === 'object') {
+        setShopSettings((prev) => ({ ...prev, ...snap.shopSettings, brandAppName: '' }));
+      }
+    } catch {
+      // ignore corrupted or unavailable cache
+    }
+  }, [supabaseConfig.enabled, acctCacheKey, session?.userId]);
+
   const clearAllUserData = useCallback(() => {
     setProducts([]);
     setInvoices([]);
@@ -412,9 +575,17 @@ export default function App() {
     setSalesmen([]);
     setCashTransactions([]);
     loadedCashKeyRef.current = null;
+    hydratedCacheUidRef.current = null;
+    silentTimeoutRetryUidRef.current = null;
+    liveRecordCountRef.current = 0;
+    if (silentRetryTimerRef.current) {
+      window.clearTimeout(silentRetryTimerRef.current);
+      silentRetryTimerRef.current = null;
+    }
     setShopSettings(DEFAULT_SHOP_SETTINGS);
     setPosCart([]);
     setActiveInvoice(null);
+    setEditingInvoice(null);
     setActiveStockInvoice(null);
     setSaleToast(null);
     setStockToast(null);
@@ -429,6 +600,13 @@ export default function App() {
     setAddDueOpen(false);
     activeSyncUserIdRef.current = null;
     seenInvoiceIdsRef.current.clear();
+    hasSeededInvoiceIdsRef.current = null;
+    hasSeededProductsRef.current = null;
+    hasSeededExpensesRef.current = null;
+    prevProductsMapRef.current.clear();
+    prevExpensesIdsRef.current.clear();
+    notificationsKeyRef.current = null;
+    setNotifications([]);
     clearSupabaseTenantCache();
     [
       STORAGE_KEYS.products,
@@ -446,6 +624,16 @@ export default function App() {
         // ignore storage error
       }
     });
+    try {
+      const cacheKeys: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith('hn_acct_cache_')) cacheKeys.push(k);
+      }
+      cacheKeys.forEach((k) => localStorage.removeItem(k));
+    } catch {
+      // ignore storage error
+    }
   }, []);
 
   // Verify real Supabase Auth session on mount and listen to auth state changes
@@ -565,12 +753,20 @@ export default function App() {
       cfg: SupabaseConfig = supabaseConfig,
       userIdOverride?: string,
       businessIdOverride?: string,
-      options?: { silent?: boolean }
+      options?: {
+        silent?: boolean;
+        showLoading?: boolean;
+        notifySuccess?: boolean;
+        forceRefresh?: boolean;
+      }
     ) => {
       if (!cfg.enabled || !cfg.projectUrl || !cfg.publishableKey) return;
       const isSilent = Boolean(options?.silent);
+      const shouldShowLoading = options?.showLoading ?? !isSilent;
       if (!isSilent) {
         setIsSyncing(true);
+      }
+      if (shouldShowLoading) {
         setIsLoadingData(true);
       }
       try {
@@ -580,35 +776,326 @@ export default function App() {
           return;
         }
         const requestUid = uid.trim().toLowerCase();
-        const data = await fetchAllSupabaseData(cfg, uid, bizId);
-        // Discard stale response if the logged-in user changed while fetching
+        const data = await Promise.race([
+          fetchAllSupabaseData(cfg, uid, bizId, Boolean(options?.forceRefresh)),
+          new Promise<never>((_, reject) =>
+            setTimeout(
+              () => reject(new Error(lang === 'bn' ? 'নেট ধীরগতির কারণে সিঙ্ক হতে সময় লাগছে — একটু পর আবার চেষ্টা করুন।' : 'Sync timed out. Please try again.')),
+              40000
+            )
+          ),
+        ]);
+        // Discard stale response if the user logged out or switched accounts while fetching
         if (
-          activeSyncUserIdRef.current &&
+          !activeSyncUserIdRef.current ||
           activeSyncUserIdRef.current.trim().toLowerCase() !== requestUid
         ) {
           return;
         }
-        setProducts(data.products);
-        setInvoices(data.invoices);
-        setCustomers(data.customers);
-        setSalesmen(mergeSalesmanMetaList(data.salesmen, uid));
-        if (
-          !data.missingOptionalTables.includes(cfg.tableMapping?.expenses || 'expenses') ||
-          data.expenses.length > 0
-        ) {
-          setExpenses(data.expenses);
-        } else {
-          setExpenses([]);
+        if (data.authFailed) {
+          if (!isSilent) {
+            setSyncNotice(
+              lang === 'bn'
+                ? 'সেশন যাচাই করা যায়নি। পুনরায় চেষ্টা করুন।'
+                : 'Could not verify session. Please try again.'
+            );
+          }
+          return;
         }
-        if (
-          !data.missingOptionalTables.includes(
-            cfg.tableMapping?.stockInvoices || 'stock_invoices'
-          ) ||
-          data.stockInvoices.length > 0
-        ) {
-          setStockInvoices(data.stockInvoices);
+        const failed = data.failedTables || {};
+        const nextProducts = !failed.products
+          ? mergeProductColorImeis(mergeProductColorStocks(data.products, uid), uid)
+          : null;
+        if (nextProducts !== null) {
+          setProducts(nextProducts);
+        }
+        if (!failed.sales) {
+          setInvoices(data.invoices);
+        }
+        if (!failed.customers) {
+          setCustomers(data.customers);
+        }
+        const nextSalesmen = !failed.salesmen ? mergeSalesmanMetaList(data.salesmen, uid) : null;
+        if (nextSalesmen !== null) {
+          setSalesmen(nextSalesmen);
+        }
+        let nextExpenses: Expense[] | null = null;
+        if (!failed.expenses) {
+          if (
+            !data.missingOptionalTables.includes(cfg.tableMapping?.expenses || 'expenses') ||
+            data.expenses.length > 0
+          ) {
+            nextExpenses = data.expenses;
+          } else {
+            nextExpenses = [];
+          }
+          setExpenses(nextExpenses);
+        }
+        let nextStockInvoices: StockInvoice[] | null = null;
+        if (!failed.stockInvoices) {
+          if (
+            !data.missingOptionalTables.includes(
+              cfg.tableMapping?.stockInvoices || 'stock_invoices'
+            ) ||
+            data.stockInvoices.length > 0
+          ) {
+            nextStockInvoices = data.stockInvoices;
+          } else {
+            nextStockInvoices = [];
+          }
+          setStockInvoices(nextStockInvoices);
+        }
+
+        // Seed seen invoice IDs, products, and expenses on first successful sync for this user;
+        // on subsequent silent/realtime polls, slide in a bottom-right toast and record notifications.
+        const isOutsideLocalWrite = Date.now() - lastLocalWriteRef.current > 8000;
+        const batchNowIso = new Date().toISOString();
+        const incomingNotifications: AppNotification[] = [];
+
+        if (hasSeededInvoiceIdsRef.current !== requestUid) {
+          if (!failed.sales) {
+            data.invoices.forEach((inv) => {
+              if (inv.id) seenInvoiceIdsRef.current.add(`sale:${inv.id}`);
+            });
+          }
+          if (!failed.stockInvoices && nextStockInvoices) {
+            nextStockInvoices.forEach((inv) => {
+              if (inv.id) seenInvoiceIdsRef.current.add(`stock:${inv.id}`);
+            });
+          }
+          if (!failed.sales && !failed.stockInvoices) {
+            hasSeededInvoiceIdsRef.current = requestUid;
+          }
         } else {
-          setStockInvoices([]);
+          if (!failed.sales && data.invoices.length > 0) {
+            const unseenSales = data.invoices.filter(
+              (inv) => inv.id && !seenInvoiceIdsRef.current.has(`sale:${inv.id}`)
+            );
+            if (unseenSales.length > 0) {
+              unseenSales.forEach((inv) => {
+                seenInvoiceIdsRef.current.add(`sale:${inv.id}`);
+                const s = getInvoiceProductSummary(inv, lang);
+                incomingNotifications.push({
+                  id: `sale:${inv.id}`,
+                  type: 'sale',
+                  title:
+                    lang === 'bn'
+                      ? `নতুন বিক্রি (${inv.invoiceNo})`
+                      : `New Sale (${inv.invoiceNo})`,
+                  message: `${s.title}${s.extraCount > 0 ? ` +${formatCount(s.extraCount, lang)}` : ''} · ${formatMoney(inv.grandTotal, lang)} · ${inv.customerName}`,
+                  timestamp: pickNotificationTimestamp(inv.createdAt, batchNowIso),
+                  read: false,
+                  source: 'mobile',
+                  invoiceId: inv.id,
+                });
+              });
+              const latestSale = unseenSales[0];
+              const summary = getInvoiceProductSummary(latestSale, lang);
+              setSaleToast({
+                invoice: latestSale,
+                remainingSummary: `${summary.title}${summary.extraCount > 0 ? ` +${formatCount(summary.extraCount, lang)}` : ''} · ${latestSale.customerName}`,
+              });
+            }
+          }
+          if (!failed.stockInvoices && nextStockInvoices && nextStockInvoices.length > 0) {
+            const unseenStocks = nextStockInvoices.filter(
+              (inv) => inv.id && !seenInvoiceIdsRef.current.has(`stock:${inv.id}`)
+            );
+            if (unseenStocks.length > 0) {
+              unseenStocks.forEach((inv) => {
+                seenInvoiceIdsRef.current.add(`stock:${inv.id}`);
+                const firstItem = inv.items[0];
+                const stockMsg = firstItem
+                  ? [
+                      firstItem.productName,
+                      formatQtyWithUnit(firstItem.qty, firstItem.unit, lang),
+                      formatMoney(inv.totalAmount, lang),
+                      inv.supplierName || '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')
+                  : `${formatMoney(inv.totalAmount, lang)}${inv.supplierName ? ` · ${inv.supplierName}` : ''}`;
+                incomingNotifications.push({
+                  id: `stock:${inv.id}`,
+                  type: 'stock_invoice',
+                  title:
+                    lang === 'bn'
+                      ? `নতুন স্টক ইনভয়েস (${inv.invoiceNo})`
+                      : `New Stock Invoice (${inv.invoiceNo})`,
+                  message: stockMsg,
+                  timestamp: pickNotificationTimestamp(inv.createdAt, batchNowIso),
+                  read: false,
+                  source: 'mobile',
+                  invoiceId: inv.id,
+                });
+              });
+              const latestStock = unseenStocks[0];
+              const first = latestStock.items[0];
+              const summaryText = first
+                ? [
+                    first.productName,
+                    formatQtyWithUnit(first.qty, first.unit, lang),
+                    first.color ? `${lang === 'bn' ? 'কালার' : 'Color'}: ${first.color}` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')
+                : latestStock.supplierName;
+              setStockToast({
+                invoice: latestStock,
+                summaryText,
+              });
+            }
+          }
+        }
+
+        // Track added/updated products from mobile app
+        if (!failed.products && nextProducts !== null) {
+          if (hasSeededProductsRef.current !== requestUid) {
+            const seeded = new Map<string, Product>();
+            nextProducts.forEach((p) => {
+              if (p.id) seeded.set(p.id, p);
+            });
+            prevProductsMapRef.current = seeded;
+            hasSeededProductsRef.current = requestUid;
+          } else {
+            if (isOutsideLocalWrite) {
+              const prevMap = prevProductsMapRef.current;
+              const nowIso = new Date().toISOString();
+              nextProducts.forEach((p) => {
+                if (!p.id) return;
+                const prev = prevMap.get(p.id);
+                if (!prev) {
+                  incomingNotifications.push({
+                    id: `prod_add:${p.id}:${nowIso}`,
+                    type: 'product_added',
+                    title:
+                      lang === 'bn'
+                        ? `নতুন পণ্য যোগ: ${p.name}`
+                        : `Product Added: ${p.name}`,
+                    message: [
+                      formatQtyWithUnit(p.stockQty, p.unit, lang),
+                      p.sellingPrice > 0 ? formatMoney(p.sellingPrice, lang) : '',
+                      [p.ram, p.rom].filter(Boolean).join('/'),
+                    ]
+                      .filter(Boolean)
+                      .join(' · '),
+                    timestamp: pickNotificationTimestamp(p.createdAt, batchNowIso),
+                    read: false,
+                    source: 'mobile',
+                    productId: p.id,
+                  });
+                } else {
+                  const changes: string[] = [];
+                  const qtyChanged = roundStockQty(prev.stockQty) !== roundStockQty(p.stockQty);
+                  if (qtyChanged) {
+                    changes.push(
+                      lang === 'bn'
+                        ? `স্টক: ${formatCount(prev.stockQty, lang)} → ${formatCount(p.stockQty, lang)}`
+                        : `Stock: ${prev.stockQty} → ${p.stockQty}`
+                    );
+                  }
+                  if (roundMoney(prev.purchasePrice) !== roundMoney(p.purchasePrice)) {
+                    changes.push(
+                      lang === 'bn'
+                        ? `ক্রয়: ${formatMoney(prev.purchasePrice, lang)} → ${formatMoney(p.purchasePrice, lang)}`
+                        : `Buy: ${formatMoney(prev.purchasePrice, lang)} → ${formatMoney(p.purchasePrice, lang)}`
+                    );
+                  }
+                  if (roundMoney(prev.sellingPrice) !== roundMoney(p.sellingPrice)) {
+                    changes.push(
+                      lang === 'bn'
+                        ? `বিক্রয়: ${formatMoney(prev.sellingPrice, lang)} → ${formatMoney(p.sellingPrice, lang)}`
+                        : `Sell: ${formatMoney(prev.sellingPrice, lang)} → ${formatMoney(p.sellingPrice, lang)}`
+                    );
+                  }
+                  if ((prev.ram || '') !== (p.ram || '') || (prev.rom || '') !== (p.rom || '')) {
+                    const spec = [p.ram, p.rom].filter(Boolean).join('/');
+                    changes.push(spec ? `${spec}` : lang === 'bn' ? 'র‍্যাম/রোম আপডেট' : 'RAM/ROM updated');
+                  }
+                  if ((prev.colors || []).join(',') !== (p.colors || []).join(',')) {
+                    changes.push(
+                      lang === 'bn'
+                        ? `কালার আপডেট (${(p.colors || []).join(', ') || '-'})`
+                        : `Colors updated (${(p.colors || []).join(', ') || '-'})`
+                    );
+                  }
+                  if (prev.name !== p.name) {
+                    changes.push(lang === 'bn' ? `নাম: ${p.name}` : `Name: ${p.name}`);
+                  }
+                  if (changes.length > 0) {
+                    incomingNotifications.push({
+                      id: `prod_upd:${p.id}:${p.updatedAt || nowIso}:${changes.join('|')}`,
+                      type: qtyChanged ? 'stock_update' : 'product_updated',
+                      title: qtyChanged
+                        ? lang === 'bn'
+                          ? `স্টক আপডেট: ${p.name}`
+                          : `Stock Updated: ${p.name}`
+                        : lang === 'bn'
+                        ? `পণ্য পরিবর্তন: ${p.name}`
+                        : `Product Updated: ${p.name}`,
+                      message: changes.join(' · '),
+                      timestamp: batchNowIso,
+                      read: false,
+                      source: 'mobile',
+                      productId: p.id,
+                    });
+                  }
+                }
+              });
+            }
+            const nextMap = new Map<string, Product>();
+            nextProducts.forEach((p) => {
+              if (p.id) nextMap.set(p.id, p);
+            });
+            prevProductsMapRef.current = nextMap;
+          }
+        }
+
+        // Track new expenses from mobile app
+        if (!failed.expenses && nextExpenses !== null) {
+          if (hasSeededExpensesRef.current !== requestUid) {
+            const seededExp = new Set<string>();
+            nextExpenses.forEach((ex) => {
+              if (ex.id) seededExp.add(ex.id);
+            });
+            prevExpensesIdsRef.current = seededExp;
+            hasSeededExpensesRef.current = requestUid;
+          } else {
+            if (isOutsideLocalWrite) {
+              const prevExp = prevExpensesIdsRef.current;
+              nextExpenses.forEach((ex) => {
+                if (!ex.id || prevExp.has(ex.id)) return;
+                incomingNotifications.push({
+                  id: `expense:${ex.id}`,
+                  type: 'expense',
+                  title:
+                    lang === 'bn'
+                      ? `নতুন খরচ: ${ex.name || 'খরচ'}`
+                      : `New Expense: ${ex.name || 'Expense'}`,
+                  message: [
+                    formatMoney(ex.amount, lang),
+                    ex.expenseDate || '',
+                    ex.description || '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · '),
+                  timestamp: pickNotificationTimestamp(ex.createdAt, batchNowIso),
+                  read: false,
+                  source: 'mobile',
+                  expenseId: ex.id,
+                });
+              });
+            }
+            const nextExp = new Set<string>();
+            nextExpenses.forEach((ex) => {
+              if (ex.id) nextExp.add(ex.id);
+            });
+            prevExpensesIdsRef.current = nextExp;
+          }
+        }
+
+        if (incomingNotifications.length > 0) {
+          pushNotifications(incomingNotifications);
         }
         let cachedLogo = '';
         try {
@@ -616,6 +1103,7 @@ export default function App() {
         } catch {
           // ignore storage errors
         }
+        let nextShopSnapshot: ShopSettings | null = null;
         if (data.shopSettings) {
           const syncedShopName = !isPlaceholderShopName(data.shopSettings?.shopName)
             ? data.shopSettings.shopName.trim()
@@ -628,15 +1116,18 @@ export default function App() {
               // ignore storage errors
             }
           }
-          setShopSettings((prev) => ({
-            ...prev,
-            ...data.shopSettings,
-            shopName: syncedShopName || prev.shopName,
-            address: data.shopSettings?.address || prev.address,
-            phone: data.shopSettings?.phone || prev.phone,
-            logoUrl: syncedLogo || prev.logoUrl || '',
-            brandAppName: '',
-          }));
+          setShopSettings((prev) => {
+            nextShopSnapshot = {
+              ...prev,
+              ...data.shopSettings,
+              shopName: syncedShopName || prev.shopName,
+              address: data.shopSettings?.address || prev.address,
+              phone: data.shopSettings?.phone || prev.phone,
+              logoUrl: syncedLogo || prev.logoUrl || '',
+              brandAppName: '',
+            };
+            return nextShopSnapshot;
+          });
           if (syncedShopName) {
             setSession((prev) =>
               prev && prev.shopName !== syncedShopName
@@ -655,14 +1146,95 @@ export default function App() {
           );
         }
 
+        // Persist lightweight per-account snapshot strictly keyed by uid when core tables loaded cleanly
+        if (uid && !failed.products && !failed.sales) {
+          try {
+            const payload = {
+              uid,
+              ts: Date.now(),
+              products: nextProducts ?? [],
+              invoices: data.invoices,
+              customers: !failed.customers ? data.customers : undefined,
+              salesmen: nextSalesmen ?? undefined,
+              expenses: nextExpenses ?? undefined,
+              stockInvoices: nextStockInvoices ?? undefined,
+              shopSettings: nextShopSnapshot ?? data.shopSettings ?? undefined,
+            };
+            const serialized = JSON.stringify(payload);
+            if (serialized.length < 3_500_000) {
+              localStorage.setItem(`hn_acct_cache_${uid}`, serialized);
+            }
+          } catch {
+            // ignore quota errors
+          }
+        }
+
         const realWarnings = data.warnings.filter(
           (w) => !/failed to fetch|networkerror|load failed|table missing \(cached\)/i.test(w)
         );
+        const totalRecords =
+          data.products.length +
+          data.invoices.length +
+          data.customers.length +
+          data.expenses.length +
+          data.stockInvoices.length;
+        if (totalRecords > 0) {
+          silentTimeoutRetryUidRef.current = null;
+          setSyncNotice(null);
+        }
         if (!isSilent) {
           if (realWarnings.length > 0) {
-            setSyncNotice(realWarnings[0]);
+            const firstWarn = realWarnings[0];
+            if (/\btimeout\b/i.test(firstWarn)) {
+              setSyncNotice(
+                lang === 'bn'
+                  ? 'নেট ধীরগতির কারণে সিঙ্ক হতে সময় লাগছে — আগের ডাটা নিরাপদ আছে। একটু পর আবার সিঙ্ক করুন।'
+                  : 'Sync is taking longer due to slow network — your existing data is safe. Please try again.'
+              );
+            } else {
+              setSyncNotice(firstWarn);
+            }
+          } else if (totalRecords === 0 && options?.notifySuccess) {
+            const uidTag = uid.slice(0, 8);
+            const bizTag = (data.businessId || bizId || '').slice(0, 8) || 'none';
+            setSyncNotice(
+              lang === 'bn'
+                ? `এই আইডিতে কোনো ডাটা পাওয়া যায়নি (ID: ${uidTag} · Biz: ${bizTag})। আপনার টেবিল/RLS অথবা Business ID সংযোগ যাচাই করুন।`
+                : `No records found for this account (ID: ${uidTag} · Biz: ${bizTag}).`
+            );
           } else {
             setSyncNotice(null);
+            if (options?.notifySuccess) {
+              setActionNotice(
+                lang === 'bn'
+                  ? `সিঙ্ক সম্পন্ন! পণ্য: ${data.products.length}, বিক্রি: ${data.invoices.length}, স্টক: ${data.stockInvoices.length}, কাস্টমার: ${data.customers.length}`
+                  : `Synced! Products: ${data.products.length}, Sales: ${data.invoices.length}, Stock: ${data.stockInvoices.length}, Customers: ${data.customers.length}`
+              );
+            }
+          }
+        } else if (realWarnings.length > 0 && totalRecords === 0) {
+          // Surface real permission/RLS/column errors when no data could load after login
+          const firstWarn = realWarnings[0];
+          if (/\btimeout\b/i.test(firstWarn)) {
+            if (liveRecordCountRef.current === 0) {
+              if (silentTimeoutRetryUidRef.current !== requestUid) {
+                silentTimeoutRetryUidRef.current = requestUid;
+                if (silentRetryTimerRef.current) window.clearTimeout(silentRetryTimerRef.current);
+                silentRetryTimerRef.current = window.setTimeout(() => {
+                  if (activeSyncUserIdRef.current?.trim().toLowerCase() === requestUid) {
+                    void syncFromSupabase(cfg, uid, bizId, { silent: true });
+                  }
+                }, 2000);
+              } else {
+                setSyncNotice(
+                  lang === 'bn'
+                    ? 'নেট ধীরগতির কারণে ডাটা লোড হতে সময় লাগছে। একটু পর সিঙ্ক বাটনে ক্লিক করুন।'
+                    : 'Data is taking longer to load due to slow network. Please click Sync to retry.'
+                );
+              }
+            }
+          } else {
+            setSyncNotice(firstWarn);
           }
         } else if (realWarnings.length === 0) {
           setSyncNotice(null);
@@ -675,11 +1247,13 @@ export default function App() {
       } finally {
         if (!isSilent) {
           setIsSyncing(false);
+        }
+        if (shouldShowLoading) {
           setIsLoadingData(false);
         }
       }
     },
-    [supabaseConfig, session?.userId, session?.businessId, lang]
+    [supabaseConfig, session?.userId, session?.businessId, lang, pushNotifications]
   );
 
   const syncTimerRef = useRef<number | null>(null);
@@ -690,7 +1264,10 @@ export default function App() {
   // Auto-sync & Debounced Realtime listener when connected to Supabase
   useEffect(() => {
     if (!supabaseConfig.enabled || !isLoggedIn) return;
-    void syncFromSupabase(supabaseConfig, sessionUserId, sessionBusinessId, { silent: true });
+    void syncFromSupabase(supabaseConfig, sessionUserId, sessionBusinessId, {
+      silent: true,
+      showLoading: liveRecordCountRef.current === 0,
+    });
 
     const client = getSupabaseClient(supabaseConfig);
     if (!client) return;
@@ -720,6 +1297,9 @@ export default function App() {
         m.shopSettings,
         m.expenses || 'expenses',
         m.stockInvoices || 'stock_invoices',
+        'purchases',
+        'stock_purchases',
+        'stock_in',
       ])
     );
     const stockInvTableName = m.stockInvoices || 'stock_invoices';
@@ -735,6 +1315,8 @@ export default function App() {
         rawRow.uid,
         rawRow.created_by,
         rawRow.merchant_id,
+        rawRow.auth_id,
+        rawRow.auth_user_id,
       ]
         .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
         .map((v) => String(v).trim().toLowerCase());
@@ -742,7 +1324,14 @@ export default function App() {
         return ownerVals.includes(targetUid);
       }
       if (targetBiz) {
-        const tenantVals = [rawRow.business_id, rawRow.businessId, rawRow.shop_id, rawRow.shopId]
+        const tenantVals = [
+          rawRow.business_id,
+          rawRow.businessId,
+          rawRow.shop_id,
+          rawRow.shopId,
+          rawRow.store_id,
+          rawRow.storeId,
+        ]
           .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
           .map((v) => String(v).trim().toLowerCase());
         return tenantVals.includes(targetBiz);
@@ -756,10 +1345,26 @@ export default function App() {
       if (!normalized.id || seenInvoiceIdsRef.current.has(`sale:${normalized.id}`)) return;
       seenInvoiceIdsRef.current.add(`sale:${normalized.id}`);
       const summary = getInvoiceProductSummary(normalized, lang);
+      // Mobile-app sale: ONLY show bottom-right toast + record in notifications (do NOT open InvoiceModal)
       setSaleToast({
         invoice: normalized,
         remainingSummary: `${summary.title} · ${normalized.customerName}`,
       });
+      pushNotifications([
+        {
+          id: `sale:${normalized.id}`,
+          type: 'sale',
+          title:
+            lang === 'bn'
+              ? `নতুন বিক্রি (${normalized.invoiceNo})`
+              : `New Sale (${normalized.invoiceNo})`,
+          message: `${summary.title}${summary.extraCount > 0 ? ` +${formatCount(summary.extraCount, lang)}` : ''} · ${formatMoney(normalized.grandTotal, lang)} · ${normalized.customerName}`,
+          timestamp: pickNotificationTimestamp(normalized.createdAt, new Date().toISOString()),
+          read: false,
+          source: 'mobile',
+          invoiceId: normalized.id,
+        },
+      ]);
     };
 
     const handleIncomingStockRow = (rawRow: any) => {
@@ -778,7 +1383,37 @@ export default function App() {
             .join(' · ')
         : normalized.supplierName;
       setStockToast({ invoice: normalized, summaryText });
+      pushNotifications([
+        {
+          id: `stock:${normalized.id}`,
+          type: 'stock_invoice',
+          title:
+            lang === 'bn'
+              ? `নতুন স্টক ইনভয়েস (${normalized.invoiceNo})`
+              : `New Stock Invoice (${normalized.invoiceNo})`,
+          message: first
+            ? [
+                first.productName,
+                formatQtyWithUnit(first.qty, first.unit, lang),
+                formatMoney(normalized.totalAmount, lang),
+                normalized.supplierName || '',
+              ]
+                .filter(Boolean)
+                .join(' · ')
+            : `${formatMoney(normalized.totalAmount, lang)}${normalized.supplierName ? ` · ${normalized.supplierName}` : ''}`,
+          timestamp: pickNotificationTimestamp(normalized.createdAt, new Date().toISOString()),
+          read: false,
+          source: 'mobile',
+          invoiceId: normalized.id,
+        },
+      ]);
     };
+
+    const isStockTable = (tbl: string) =>
+      tbl === stockInvTableName ||
+      tbl === 'purchases' ||
+      tbl === 'stock_purchases' ||
+      tbl === 'stock_in';
 
     if (uidFilter || bizFilter) {
       for (const tbl of watchedTables) {
@@ -789,7 +1424,7 @@ export default function App() {
             (payload: any) => {
               if (payload?.eventType === 'INSERT') {
                 if (tbl === m.sales) handleIncomingSaleRow(payload.new);
-                if (tbl === stockInvTableName) handleIncomingStockRow(payload.new);
+                if (isStockTable(tbl)) handleIncomingStockRow(payload.new);
               }
               scheduleSync();
             }
@@ -802,7 +1437,7 @@ export default function App() {
             (payload: any) => {
               if (payload?.eventType === 'INSERT') {
                 if (tbl === m.sales) handleIncomingSaleRow(payload.new);
-                if (tbl === stockInvTableName) handleIncomingStockRow(payload.new);
+                if (isStockTable(tbl)) handleIncomingStockRow(payload.new);
               }
               scheduleSync();
             }
@@ -846,12 +1481,13 @@ export default function App() {
 
     channel.subscribe();
 
-    // Silent background auto-pull on focus, visibility, reconnect, or interval (zero spinner/notice)
+    // Silent background auto-pull on focus, visibility, reconnect, or fast 10s interval (zero spinner/notice)
     let lastAutoPullAt = Date.now();
     const triggerAutoPull = (force = false) => {
       if (document.visibilityState === 'hidden') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       const now = Date.now();
-      if (!force && now - lastAutoPullAt < 5000) return;
+      if (!force && now - lastAutoPullAt < 2500) return;
       if (now - lastLocalWriteRef.current < 800) return;
       lastAutoPullAt = now;
       void syncFromSupabase(supabaseConfig, sessionUserId, sessionBusinessId, { silent: true });
@@ -865,7 +1501,7 @@ export default function App() {
     window.addEventListener('focus', handleFocus);
     window.addEventListener('online', handleOnline);
     document.addEventListener('visibilitychange', handleVisibility);
-    const pollInterval = window.setInterval(() => triggerAutoPull(), 60000);
+    const pollInterval = window.setInterval(() => triggerAutoPull(), 10000);
 
     return () => {
       if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
@@ -875,7 +1511,7 @@ export default function App() {
       window.clearInterval(pollInterval);
       client.removeChannel(channel);
     };
-  }, [supabaseConfig, isLoggedIn, sessionUserId, sessionBusinessId, syncFromSupabase, lang]);
+  }, [supabaseConfig, isLoggedIn, sessionUserId, sessionBusinessId, syncFromSupabase, lang, pushNotifications]);
 
 
 
@@ -896,8 +1532,7 @@ export default function App() {
         if (res.shopSettings) {
           setShopSettings((prev) => ({ ...prev, ...res.shopSettings }));
         }
-        // Load account data silently in the background with zero spinner/notice
-        void syncFromSupabase(supabaseConfig, res.session.userId, res.session.businessId, { silent: true });
+        // Single initial sync is triggered automatically by the session useEffect above.
         return { ok: true };
       }
       return {
@@ -1047,6 +1682,8 @@ export default function App() {
       updatedAt: new Date().toISOString(),
     };
     setProducts((prev) => [stampedProd, ...prev.filter((p) => p.id !== stampedProd.id)]);
+    saveProductColorStocks(stampedProd.id, stampedProd.colorStocks, session?.userId);
+    saveProductColorImeis(stampedProd.id, stampedProd.colorImeis, session?.userId);
 
     // Auto-create a full Stock Invoice whenever a new product is added or stock qty increases
     const addedQty = prevProd
@@ -1056,13 +1693,18 @@ export default function App() {
     if (addedQty > 0) {
       const colorText = (stampedProd.colors || []).filter(Boolean).join(', ');
       const lineTotal = roundMoney((stampedProd.purchasePrice || 0) * addedQty);
+      const effectiveSupplierName =
+        (stampedProd.supplierName || '').trim() ||
+        (lang === 'bn' ? 'নিজস্ব স্টক এন্ট্রি' : 'Direct Stock Entry');
+      const effectiveSupplierPhone =
+        (stampedProd.supplierPhone || '').trim() || effectiveShopSettings.phone || '';
       autoStockInvoice = {
         id: generateUuid(),
         invoiceNo: makeStockInvoiceNo(),
         purchaseDate: prevProd ? getTodayISO() : stampedProd.entryDate || getTodayISO(),
         createdAt: new Date().toISOString(),
-        supplierName: lang === 'bn' ? 'নিজস্ব স্টক এন্ট্রি' : 'Direct Stock Entry',
-        supplierPhone: effectiveShopSettings.phone || '',
+        supplierName: effectiveSupplierName,
+        supplierPhone: effectiveSupplierPhone,
         supplierAddress: effectiveShopSettings.address || '',
         items: [
           {
@@ -1073,6 +1715,7 @@ export default function App() {
             brand: stampedProd.brand || '',
             model: stampedProd.model || '',
             color: colorText,
+            colorStocks: stampedProd.colorStocks,
             ram: stampedProd.ram || '',
             rom: stampedProd.rom || '',
             imeiOrSerial: stampedProd.imeiOrSerial || '',
@@ -1093,17 +1736,20 @@ export default function App() {
       };
       seenInvoiceIdsRef.current.add(`stock:${autoStockInvoice.id}`);
       setStockInvoices((prev) => [autoStockInvoice!, ...prev]);
-      const summaryParts = [
-        stampedProd.name,
-        formatQtyWithUnit(addedQty, stampedProd.unit, lang),
-        colorText ? `${lang === 'bn' ? 'কালার' : 'Color'}: ${colorText}` : '',
-      ].filter(Boolean);
-      setStockToast({
-        invoice: autoStockInvoice,
-        summaryText: summaryParts.join(' · '),
-      });
-      setAutoPrintStockInvoice(false);
-      setActiveStockInvoice(autoStockInvoice);
+      const clientForPreview = getSupabaseClient(supabaseConfig);
+      if (!clientForPreview) {
+        const summaryParts = [
+          stampedProd.name,
+          formatQtyWithUnit(addedQty, stampedProd.unit, lang),
+          colorText ? `${lang === 'bn' ? 'কালার' : 'Color'}: ${colorText}` : '',
+        ].filter(Boolean);
+        setStockToast({
+          invoice: autoStockInvoice,
+          summaryText: summaryParts.join(' · '),
+        });
+        setAutoPrintStockInvoice(false);
+        setActiveStockInvoice(autoStockInvoice);
+      }
     }
 
     const client = getSupabaseClient(supabaseConfig);
@@ -1124,6 +1770,10 @@ export default function App() {
         return false;
       }
       if (savedId && savedId !== stampedProd.id) {
+        saveProductColorStocks(savedId, stampedProd.colorStocks, session?.userId);
+        removeProductColorStocks(stampedProd.id, session?.userId);
+        saveProductColorImeis(savedId, stampedProd.colorImeis, session?.userId);
+        removeProductColorImeis(stampedProd.id, session?.userId);
         setProducts((prev) =>
           prev.map((p) => (p.id === stampedProd.id ? { ...p, id: savedId } : p))
         );
@@ -1136,6 +1786,18 @@ export default function App() {
                 items: autoStockInvoice.items.map((it) => ({ ...it, productId: savedId })),
               }
             : autoStockInvoice;
+        const colorText = (stampedProd.colors || []).filter(Boolean).join(', ');
+        const summaryParts = [
+          stampedProd.name,
+          formatQtyWithUnit(addedQty, stampedProd.unit, lang),
+          colorText ? `${lang === 'bn' ? 'কালার' : 'Color'}: ${colorText}` : '',
+        ].filter(Boolean);
+        setStockToast({
+          invoice: finalInv,
+          summaryText: summaryParts.join(' · '),
+        });
+        setAutoPrintStockInvoice(false);
+        setActiveStockInvoice(finalInv);
         const stockInvTbl = supabaseConfig.tableMapping.stockInvoices || 'stock_invoices';
         const invRes = await smartUpsertRow(
           client,
@@ -1218,6 +1880,7 @@ export default function App() {
               : `"${removedProd.name}" deleted`
           );
         }
+        removeProductColorStocks(id, session?.userId);
         void broadcastInvoiceEvent(
           client,
           'product_updated',
@@ -1291,15 +1954,22 @@ export default function App() {
     };
     setInvoices((prev) => [cleanInvoice, ...prev]);
 
-    // Deduct stock quantities cleanly with decimal precision
+    // Deduct stock quantities cleanly with decimal precision (and matching per-color stock)
     const updatedProducts: Product[] = [];
     const nextProductList = products.map((p) => {
-      const soldQty = cleanInvoice.items
-        .filter((it) => it.productId === p.id)
-        .reduce((sum, it) => sum + Number(it.qty || 0), 0);
+      const matchedItems = cleanInvoice.items.filter((it) => it.productId === p.id);
+      const soldQty = matchedItems.reduce((sum, it) => sum + Number(it.qty || 0), 0);
       if (soldQty <= 0) return p;
+      let nextColorStocks = p.colorStocks;
+      if (nextColorStocks) {
+        for (const it of matchedItems) {
+          nextColorStocks = adjustProductColorStocks(nextColorStocks, it.variant, -Number(it.qty || 0));
+        }
+        saveProductColorStocks(p.id, nextColorStocks, session?.userId);
+      }
       const nextProd: Product = {
         ...p,
+        colorStocks: nextColorStocks,
         stockQty: Math.max(0, roundStockQty(p.stockQty - soldQty)),
         updatedAt: new Date().toISOString(),
       };
@@ -1317,6 +1987,9 @@ export default function App() {
       .join(' · ');
 
     seenInvoiceIdsRef.current.add(`sale:${cleanInvoice.id}`);
+    // Web sale: immediately open InvoiceModal AND show the bottom-right toast
+    setAutoPrintInvoice(false);
+    setActiveInvoice(cleanInvoice);
     setSaleToast({ invoice: cleanInvoice, remainingSummary });
 
     // Upsert customer record if phone or non-walkin name provided
@@ -1378,6 +2051,7 @@ export default function App() {
         session?.userId,
         session?.businessId
       );
+      void syncFromSupabase(supabaseConfig, session?.userId, session?.businessId, { silent: true });
     }
   };
 
@@ -1424,6 +2098,137 @@ export default function App() {
         client,
         'stock_invoice_created',
         { invoice: cleanStockInv },
+        session?.userId,
+        session?.businessId
+      );
+    }
+  };
+
+  const handleUpdateSale = async (
+    updatedInvoice: SaleInvoice,
+    originalInvoice: SaleInvoice
+  ) => {
+    lastLocalWriteRef.current = Date.now();
+    const cleanInvoice: SaleInvoice = {
+      ...updatedInvoice,
+      id: ensureUuid(updatedInvoice.id),
+    };
+    setInvoices((prev) =>
+      prev.map((inv) => (inv.id === originalInvoice.id ? cleanInvoice : inv))
+    );
+    if (activeInvoice?.id === originalInvoice.id) {
+      setActiveInvoice(cleanInvoice);
+    }
+
+    // Reconcile stock delta: restore old sold qty, deduct new sold qty
+    const oldQtyByProd = new Map<string, number>();
+    for (const it of originalInvoice.items) {
+      if (!it.productId) continue;
+      oldQtyByProd.set(
+        it.productId,
+        roundStockQty((oldQtyByProd.get(it.productId) || 0) + Number(it.qty || 0))
+      );
+    }
+    const newQtyByProd = new Map<string, number>();
+    for (const it of cleanInvoice.items) {
+      if (!it.productId) continue;
+      newQtyByProd.set(
+        it.productId,
+        roundStockQty((newQtyByProd.get(it.productId) || 0) + Number(it.qty || 0))
+      );
+    }
+    const touchedIds = new Set<string>([
+      ...oldQtyByProd.keys(),
+      ...newQtyByProd.keys(),
+    ]);
+    const updatedProducts: Product[] = [];
+    if (touchedIds.size > 0) {
+      const nextProductList = products.map((p) => {
+        if (!touchedIds.has(p.id)) return p;
+        const oldQ = oldQtyByProd.get(p.id) || 0;
+        const newQ = newQtyByProd.get(p.id) || 0;
+        const delta = roundStockQty(newQ - oldQ);
+        let nextColorStocks = p.colorStocks;
+        let colorChanged = false;
+        if (nextColorStocks) {
+          const oldItems = originalInvoice.items.filter((it) => it.productId === p.id);
+          const newItems = cleanInvoice.items.filter((it) => it.productId === p.id);
+          const beforeJson = JSON.stringify(nextColorStocks);
+          for (const it of oldItems) {
+            nextColorStocks = adjustProductColorStocks(nextColorStocks, it.variant, Number(it.qty || 0));
+          }
+          for (const it of newItems) {
+            nextColorStocks = adjustProductColorStocks(nextColorStocks, it.variant, -Number(it.qty || 0));
+          }
+          colorChanged = JSON.stringify(nextColorStocks) !== beforeJson;
+          if (colorChanged) {
+            saveProductColorStocks(p.id, nextColorStocks, session?.userId);
+          }
+        }
+        if (Math.abs(delta) < 0.0001 && !colorChanged) return p;
+        const nextProd: Product = {
+          ...p,
+          colorStocks: nextColorStocks,
+          stockQty: Math.max(0, roundStockQty(p.stockQty - delta)),
+          updatedAt: new Date().toISOString(),
+        };
+        updatedProducts.push(nextProd);
+        return nextProd;
+      });
+      setProducts(nextProductList);
+    }
+
+    // Adjust customer purchase/due totals by the invoice difference
+    let customerToSync: Customer | null = null;
+    const totalDiff = roundMoney(cleanInvoice.grandTotal - originalInvoice.grandTotal);
+    const dueDiff = roundMoney(cleanInvoice.dueAmount - originalInvoice.dueAmount);
+    const cleanCustPhone = (cleanInvoice.customerPhone || '').trim();
+    const hasRealPhone = Boolean(cleanCustPhone && cleanCustPhone !== '-');
+    if (Math.abs(totalDiff) > 0.009 || Math.abs(dueDiff) > 0.009) {
+      const existing = customers.find(
+        (c) =>
+          (cleanInvoice.customerId && c.id === cleanInvoice.customerId) ||
+          (hasRealPhone && c.phone && c.phone.trim() === cleanCustPhone) ||
+          c.name.trim().toLowerCase() === cleanInvoice.customerName.trim().toLowerCase()
+      );
+      if (existing) {
+        customerToSync = {
+          ...existing,
+          totalPurchases: Math.max(0, roundMoney(existing.totalPurchases + totalDiff)),
+          totalDue: Math.max(0, roundMoney(existing.totalDue + dueDiff)),
+        };
+        setCustomers((prev) =>
+          prev.map((c) => (c.id === existing.id ? customerToSync! : c))
+        );
+      }
+    }
+
+    setActionNotice(
+      lang === 'bn'
+        ? `ইনভয়েস (${cleanInvoice.invoiceNo}) আপডেট হয়েছে এবং স্টক সমন্বয় করা হয়েছে।`
+        : `Invoice (${cleanInvoice.invoiceNo}) updated and stock adjusted.`
+    );
+
+    const client = getSupabaseClient(supabaseConfig);
+    if (client) {
+      const res = await updateSaleInSupabase(
+        client,
+        supabaseConfig,
+        cleanInvoice,
+        updatedProducts,
+        customerToSync,
+        session?.userId,
+        session?.businessId
+      );
+      if (res.error) {
+        setSyncNotice(res.error);
+      } else {
+        setSyncNotice(null);
+      }
+      void broadcastInvoiceEvent(
+        client,
+        'product_updated',
+        { invoiceId: cleanInvoice.id },
         session?.userId,
         session?.businessId
       );
@@ -1547,35 +2352,48 @@ export default function App() {
     if (client) {
       const m = supabaseConfig.tableMapping;
       const stockInvTbl = m.stockInvoices || 'stock_invoices';
-      const tasks: Promise<any>[] = [
-        smartUpsertRow(
-          client,
-          stockInvTbl,
-          toStockInvoiceRow(cleanInv, session?.userId, session?.businessId)
-        ).then(({ error }) => {
-          if (error) setSyncNotice(`Stock Invoice sync: ${error.message}`);
-        }),
-        ...newProducts.map((np) =>
-          smartUpsertRow(
-            client,
-            m.products,
-            toProductRow(np, session?.userId, session?.businessId, m.products)
-          )
+      const invPromise = smartUpsertRow(
+        client,
+        stockInvTbl,
+        toStockInvoiceRow(cleanInv, session?.userId, session?.businessId)
+      ).then(({ error }) => {
+        if (error) setSyncNotice(`Stock Invoice sync: ${error.message}`);
+      });
+
+      const productTaskFns: Array<() => Promise<any>> = [
+        ...newProducts.map(
+          (np) => () =>
+            smartUpsertRow(
+              client,
+              m.products,
+              toProductRow(np, session?.userId, session?.businessId, m.products)
+            )
         ),
-        ...updatedProducts.map((up) =>
-          fastUpdateStockQty(client, m.products, up.id, up.stockQty, session?.userId).then((res) => {
-            if (res.error) {
-              return smartUpsertRow(
-                client,
-                m.products,
-                toProductRow(up, session?.userId, session?.businessId, m.products)
-              );
-            }
-            return res;
-          })
+        ...updatedProducts.map(
+          (up) => () =>
+            fastUpdateStockQty(client, m.products, up.id, up.stockQty, session?.userId).then(
+              (res) => {
+                if (res.error) {
+                  return smartUpsertRow(
+                    client,
+                    m.products,
+                    toProductRow(up, session?.userId, session?.businessId, m.products)
+                  );
+                }
+                return res;
+              }
+            )
         ),
       ];
-      const results = await Promise.all(tasks);
+
+      const results: any[] = [];
+      const batchSize = 3;
+      for (let i = 0; i < productTaskFns.length; i += batchSize) {
+        const chunk = productTaskFns.slice(i, i + batchSize).map((fn) => fn());
+        const chunkRes = await Promise.all(chunk);
+        results.push(...chunkRes);
+      }
+      await invPromise;
       lastLocalWriteRef.current = Date.now();
       const firstProdErr = results.find((r) => r?.error)?.error?.message;
       if (firstProdErr) {
@@ -2051,8 +2869,16 @@ export default function App() {
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           isSupabaseConnected={supabaseConfig.enabled}
           isSyncing={isSyncing}
-          onSyncNow={() => syncFromSupabase()}
+          onSyncNow={() =>
+            syncFromSupabase(supabaseConfig, session?.userId, session?.businessId, {
+              notifySuccess: true,
+              forceRefresh: true,
+              showLoading: products.length === 0 && invoices.length === 0,
+            })
+          }
           shopSettings={effectiveShopSettings}
+          unreadNotifications={unreadNotificationCount}
+          onOpenNotifications={handleOpenNotifications}
         />
 
         <div className="flex-1 flex min-h-0 overflow-hidden">
@@ -2074,131 +2900,151 @@ export default function App() {
           />
 
           <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
-            {/* Floating Top Sale Invoice Pop-up Notification */}
-            {saleToast && (
-              <div className="no-print fixed top-3 left-1/2 -translate-x-1/2 z-[60] w-[calc(100%-1.5rem)] max-w-2xl bg-emerald-700 text-white px-4 py-3 rounded-2xl shadow-2xl border border-emerald-500/50 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                  <CheckCircle2 className="w-5 h-5 text-emerald-200 shrink-0" />
-                  <div className="min-w-0 text-xs sm:text-sm">
-                    {(() => {
-                      const summary = getInvoiceProductSummary(saleToast.invoice, lang);
-                      return (
-                        <div className="font-extrabold truncate">
-                          {summary.title}
-                          {summary.extraCount > 0
-                            ? ` +${formatCount(summary.extraCount, lang)}`
-                            : ''}
-                          <span className="ml-2 text-xs font-normal text-emerald-100 font-mono-num">
-                            ({saleToast.invoice.invoiceNo})
-                          </span>
-                          {' · '}
-                          {formatMoney(saleToast.invoice.grandTotal, lang)}
+            {/* Bottom-Right Slide-In Invoice Notifications (Sale & Stock Entry — Web & Mobile) */}
+            {(saleToast || stockToast) && (
+              <div className="no-print fixed bottom-4 right-4 z-[60] flex flex-col-reverse gap-2.5 w-[356px] max-w-[calc(100vw-2rem)] pointer-events-none">
+                {saleToast && (
+                  <div
+                    key={`sale-toast-${saleToast.invoice.id}`}
+                    className="pointer-events-auto hn-toast-slide-in bg-[#8C0D18] text-white rounded-2xl shadow-2xl border border-white/20 px-4 py-3.5 space-y-2.5"
+                  >
+                    <div className="flex items-start justify-between gap-2.5">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <div className="w-8 h-8 rounded-xl bg-white/15 flex items-center justify-center shrink-0 mt-0.5">
+                          <CheckCircle2 className="w-4.5 h-4.5 text-amber-300" />
                         </div>
-                      );
-                    })()}
-                    {saleToast.remainingSummary && (
-                      <div className="text-[11px] text-emerald-100 truncate tabular-nums">
-                        {saleToast.remainingSummary}
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-xs font-extrabold tracking-tight">
+                              {lang === 'bn' ? 'নতুন বিক্রয় ইনভয়েস' : 'New Sale Invoice'}
+                            </span>
+                            <span className="text-[10px] font-mono-num text-white/85 bg-black/20 px-1.5 py-0.5 rounded-md">
+                              {saleToast.invoice.invoiceNo}
+                            </span>
+                          </div>
+                          {(() => {
+                            const summary = getInvoiceProductSummary(saleToast.invoice, lang);
+                            return (
+                              <div className="text-[12px] font-bold text-white/95 truncate mt-0.5 tabular-nums">
+                                {summary.title}
+                                {summary.extraCount > 0 ? ` +${formatCount(summary.extraCount, lang)}` : ''}
+                                {' · '}
+                                {formatMoney(saleToast.invoice.grandTotal, lang)}
+                              </div>
+                            );
+                          })()}
+                          {saleToast.remainingSummary && (
+                            <div className="text-[11px] text-white/80 truncate tabular-nums">
+                              {saleToast.remainingSummary}
+                            </div>
+                          )}
+                        </div>
                       </div>
-                    )}
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAutoPrintInvoice(false);
-                      setActiveInvoice(saleToast.invoice);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white text-[#8C0D18] hover:bg-[#FDF0F1] text-xs font-extrabold cursor-pointer"
-                  >
-                    <FileText className="w-3.5 h-3.5" />
-                    <span>{lang === 'bn' ? 'ইনভয়েস দেখুন' : 'View Invoice'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      printSaleInvoice(saleToast.invoice, effectiveShopSettings, lang, false);
-                      setAutoPrintInvoice(false);
-                      setActiveInvoice(saleToast.invoice);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-amber-300 text-[#1F1214] hover:bg-amber-200 text-xs font-extrabold cursor-pointer"
-                  >
-                    <Printer className="w-3.5 h-3.5" />
-                    <span>{lang === 'bn' ? 'প্রিন্ট করুন' : 'Print'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSaleToast(null)}
-                    className="p-1.5 rounded-full hover:bg-white/15 cursor-pointer"
-                    aria-label="Dismiss notification"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Floating Top Stock Invoice Pop-up Notification */}
-            {stockToast && (
-              <div
-                className={`no-print fixed ${
-                  saleToast ? 'top-20' : 'top-3'
-                } left-1/2 -translate-x-1/2 z-[60] w-[calc(100%-1.5rem)] max-w-2xl bg-[#8C0D18] text-white px-4 py-3 rounded-2xl shadow-2xl border border-white/20 flex flex-wrap items-center justify-between gap-3`}
-              >
-                <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                  <Package className="w-5 h-5 text-amber-300 shrink-0" />
-                  <div className="min-w-0 text-xs sm:text-sm">
-                    <div className="font-extrabold truncate">
-                      {lang === 'bn' ? 'স্টক ইনভয়েস তৈরি হয়েছে' : 'Stock Invoice Created'}
-                      <span className="ml-2 text-xs font-normal text-white/80 font-mono-num">
-                        ({stockToast.invoice.invoiceNo})
-                      </span>
-                      {' · '}
-                      {formatMoney(stockToast.invoice.totalAmount, lang)}
+                      <button
+                        type="button"
+                        onClick={() => setSaleToast(null)}
+                        className="p-1 rounded-full hover:bg-white/20 text-white/90 cursor-pointer shrink-0"
+                        aria-label="Dismiss notification"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
                     </div>
-                    {stockToast.summaryText && (
-                      <div className="text-[11px] text-white/85 truncate tabular-nums">
-                        {stockToast.summaryText}
-                      </div>
-                    )}
-                  </div>
-                </div>
 
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAutoPrintStockInvoice(false);
-                      setActiveStockInvoice(stockToast.invoice);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white text-[#8C0D18] hover:bg-[#FDF0F1] text-xs font-extrabold cursor-pointer"
+                    <div className="flex items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAutoPrintInvoice(false);
+                          setActiveInvoice(saleToast.invoice);
+                        }}
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-white text-[#8C0D18] hover:bg-[#FDF0F1] text-xs font-extrabold cursor-pointer transition-colors"
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        <span>{lang === 'bn' ? 'দেখুন' : 'View'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          printSaleInvoice(saleToast.invoice, effectiveShopSettings, lang, false, products);
+                          setAutoPrintInvoice(false);
+                          setActiveInvoice(saleToast.invoice);
+                        }}
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-300 text-[#1F1214] hover:bg-amber-200 text-xs font-extrabold cursor-pointer transition-colors"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                        <span>{lang === 'bn' ? 'প্রিন্ট' : 'Print'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {stockToast && (
+                  <div
+                    key={`stock-toast-${stockToast.invoice.id}`}
+                    className="pointer-events-auto hn-toast-slide-in bg-[#52050B] text-white rounded-2xl shadow-2xl border border-white/20 px-4 py-3.5 space-y-2.5"
                   >
-                    <FileText className="w-3.5 h-3.5" />
-                    <span>{lang === 'bn' ? 'ইনভয়েস দেখুন' : 'View Invoice'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      printStockInvoice(stockToast.invoice, effectiveShopSettings, lang, true);
-                      setAutoPrintStockInvoice(false);
-                      setActiveStockInvoice(stockToast.invoice);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-amber-300 text-[#1F1214] hover:bg-amber-200 text-xs font-extrabold cursor-pointer"
-                  >
-                    <Printer className="w-3.5 h-3.5" />
-                    <span>{lang === 'bn' ? 'প্রিন্ট করুন' : 'Print'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setStockToast(null)}
-                    className="p-1.5 rounded-full hover:bg-white/15 cursor-pointer"
-                    aria-label="Dismiss stock notification"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
+                    <div className="flex items-start justify-between gap-2.5">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <div className="w-8 h-8 rounded-xl bg-white/15 flex items-center justify-center shrink-0 mt-0.5">
+                          <Package className="w-4.5 h-4.5 text-emerald-200" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-xs font-extrabold tracking-tight">
+                              {lang === 'bn' ? 'নতুন স্টক এন্ট্রি' : 'New Stock Entry'}
+                            </span>
+                            <span className="text-[10px] font-mono-num text-white/85 bg-black/20 px-1.5 py-0.5 rounded-md">
+                              {stockToast.invoice.invoiceNo}
+                            </span>
+                          </div>
+                          <div className="text-[12px] font-bold text-white/95 truncate mt-0.5 tabular-nums">
+                            {formatMoney(stockToast.invoice.totalAmount, lang)}
+                            {stockToast.invoice.supplierName ? ` · ${stockToast.invoice.supplierName}` : ''}
+                          </div>
+                          {stockToast.summaryText && (
+                            <div className="text-[11px] text-white/80 truncate tabular-nums">
+                              {stockToast.summaryText}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setStockToast(null)}
+                        className="p-1 rounded-full hover:bg-white/20 text-white/90 cursor-pointer shrink-0"
+                        aria-label="Dismiss stock notification"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAutoPrintStockInvoice(false);
+                          setActiveStockInvoice(stockToast.invoice);
+                        }}
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-white text-[#52050B] hover:bg-[#FDF0F1] text-xs font-extrabold cursor-pointer transition-colors"
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        <span>{lang === 'bn' ? 'দেখুন' : 'View'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          printStockInvoice(stockToast.invoice, effectiveShopSettings, lang, true, products);
+                          setAutoPrintStockInvoice(false);
+                          setActiveStockInvoice(stockToast.invoice);
+                        }}
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-300 text-[#1F1214] hover:bg-amber-200 text-xs font-extrabold cursor-pointer transition-colors"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                        <span>{lang === 'bn' ? 'প্রিন্ট' : 'Print'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -2297,6 +3143,7 @@ export default function App() {
                     setAutoPrintInvoice(false);
                     setActiveInvoice(inv);
                   }}
+                  onEditInvoice={(inv) => setEditingInvoice(inv)}
                   onOpenManualSale={() => setManualSaleOpen(true)}
                 />
               )}
@@ -2353,14 +3200,14 @@ export default function App() {
                   onBack={() => setActiveTab('dashboard')}
                   onOpenInvoice={(inv, printNow) => {
                     if (printNow) {
-                      printSaleInvoice(inv, effectiveShopSettings, lang, false);
+                      printSaleInvoice(inv, effectiveShopSettings, lang, false, products);
                     }
                     setAutoPrintInvoice(false);
                     setActiveInvoice(inv);
                   }}
                   onOpenStockInvoice={(inv, printNow) => {
                     if (printNow) {
-                      printStockInvoice(inv, effectiveShopSettings, lang, true);
+                      printStockInvoice(inv, effectiveShopSettings, lang, true, products);
                     }
                     setAutoPrintStockInvoice(false);
                     setActiveStockInvoice(inv);
@@ -2381,7 +3228,7 @@ export default function App() {
                   onBack={() => setActiveTab('dashboard')}
                   onOpenInvoice={(inv, printNow) => {
                     if (printNow) {
-                      printSaleInvoice(inv, effectiveShopSettings, lang, false);
+                      printSaleInvoice(inv, effectiveShopSettings, lang, false, products);
                     }
                     setAutoPrintInvoice(false);
                     setActiveInvoice(inv);
@@ -2399,7 +3246,7 @@ export default function App() {
                   onBack={() => setActiveTab('dashboard')}
                   onOpenInvoice={(inv, printNow) => {
                     if (printNow) {
-                      printSaleInvoice(inv, effectiveShopSettings, lang, false);
+                      printSaleInvoice(inv, effectiveShopSettings, lang, false, products);
                     }
                     setAutoPrintInvoice(false);
                     setActiveInvoice(inv);
@@ -2425,13 +3272,14 @@ export default function App() {
                   lang={lang}
                   stockInvoices={stockInvoices}
                   salesInvoices={invoices}
+                  products={products}
                   session={session}
                   shopSettings={effectiveShopSettings}
                   onNavigate={setActiveTab}
                   onOpenStockPurchase={() => setStockPurchaseOpen(true)}
                   onOpenStockInvoice={(inv, printNow) => {
                     if (printNow) {
-                      printStockInvoice(inv, effectiveShopSettings, lang, true);
+                      printStockInvoice(inv, effectiveShopSettings, lang, true, products);
                     }
                     setAutoPrintStockInvoice(false);
                     setActiveStockInvoice(inv);
@@ -2451,11 +3299,12 @@ export default function App() {
                   onNavigate={setActiveTab}
                   onOpenInvoice={(inv, printNow) => {
                     if (printNow) {
-                      printSaleInvoice(inv, effectiveShopSettings, lang, false);
+                      printSaleInvoice(inv, effectiveShopSettings, lang, false, products);
                     }
                     setAutoPrintInvoice(false);
                     setActiveInvoice(inv);
                   }}
+                  onEditInvoice={(inv) => setEditingInvoice(inv)}
                   onDeleteInvoice={handleDeleteInvoice}
                 />
               )}
@@ -2468,7 +3317,7 @@ export default function App() {
                   onSaveCustomer={handleSaveCustomer}
                   onOpenInvoice={(inv, autoPrint = false) => {
                     if (autoPrint) {
-                      printSaleInvoice(inv, effectiveShopSettings, lang, false);
+                      printSaleInvoice(inv, effectiveShopSettings, lang, false, products);
                     }
                     setAutoPrintInvoice(false);
                     setActiveInvoice(inv);
@@ -2486,7 +3335,7 @@ export default function App() {
                   onCollectDue={handleCollectDue}
                   onOpenInvoice={(inv, autoPrint = false) => {
                     if (autoPrint) {
-                      printSaleInvoice(inv, effectiveShopSettings, lang, false);
+                      printSaleInvoice(inv, effectiveShopSettings, lang, false, products);
                     }
                     setAutoPrintInvoice(false);
                     setActiveInvoice(inv);
@@ -2534,6 +3383,143 @@ export default function App() {
                 />
               )}
 
+              {activeTab === 'notifications' && (
+                <NotificationsView
+                  lang={lang}
+                  notifications={notifications}
+                  onBack={() => setActiveTab('dashboard')}
+                  onClearAll={handleClearNotifications}
+                  onOpenNotification={(n) => {
+                    const invNoMatch = n.title.match(/\(([^)]+)\)/)?.[1]?.trim() || '';
+
+                    // 1. Sale notification -> open Sale Invoice popup directly
+                    if (n.type === 'sale') {
+                      const inv =
+                        (n.invoiceId && invoices.find((item) => item.id === n.invoiceId)) ||
+                        (saleToast && saleToast.invoice.id === n.invoiceId ? saleToast.invoice : null) ||
+                        (invNoMatch
+                          ? invoices.find((item) => item.invoiceNo === invNoMatch) || null
+                          : null);
+                      if (inv) {
+                        setAutoPrintInvoice(false);
+                        setActiveInvoice(inv);
+                      } else {
+                        setNotifPopup({
+                          expense: null,
+                          notification: n,
+                          detailsTab: 'sales-invoices',
+                          detailsLabel: lang === 'bn' ? 'বিক্রয় ইনভয়েস দেখুন' : 'View Sales Invoices',
+                        });
+                      }
+                      return;
+                    }
+
+                    // 2. Expense notification -> open Expense detail popup with "View Details" button
+                    if (n.type === 'expense') {
+                      const targetExpId =
+                        n.expenseId ||
+                        (n.id.startsWith('expense:') ? n.id.slice('expense:'.length) : '');
+                      const matchedExp = targetExpId
+                        ? expenses.find((ex) => ex.id === targetExpId) || null
+                        : null;
+                      setNotifPopup({
+                        expense: matchedExp,
+                        notification: n,
+                        detailsTab: 'monthly-expenses',
+                        detailsLabel: lang === 'bn' ? 'বিস্তারিত দেখুন' : 'View Details',
+                      });
+                      return;
+                    }
+
+                    // 3. Stock / Product notification -> open ready-made Stock Invoice modal directly!
+                    const titleProductName = n.title.includes(':')
+                      ? n.title.split(':').slice(1).join(':').trim().toLowerCase()
+                      : '';
+                    const matchedProd =
+                      (n.productId && products.find((p) => p.id === n.productId)) ||
+                      (titleProductName
+                        ? products.find((p) => (p.name || '').trim().toLowerCase() === titleProductName) || null
+                        : null);
+                    const lookupProdId = n.productId || matchedProd?.id || '';
+
+                    let stockInv: StockInvoice | null =
+                      (n.invoiceId && stockInvoices.find((item) => item.id === n.invoiceId)) ||
+                      (stockToast && stockToast.invoice.id === n.invoiceId
+                        ? stockToast.invoice
+                        : null) ||
+                      (invNoMatch
+                        ? stockInvoices.find((item) => item.invoiceNo === invNoMatch) || null
+                        : null);
+
+                    if (!stockInv && lookupProdId) {
+                      stockInv =
+                        stockInvoices.find((inv) => inv.id === `auto-entry-${lookupProdId}`) ||
+                        stockInvoices.find((inv) =>
+                          inv.items.some((it) => it.productId === lookupProdId)
+                        ) ||
+                        null;
+                    }
+
+                    if (!stockInv && matchedProd) {
+                      const qty = Math.max(1, Number(matchedProd.stockQty || 1));
+                      const unitPrice = Number(matchedProd.purchasePrice || 0);
+                      const totalAmount = roundMoney(unitPrice * qty);
+                      const pDate = (matchedProd.entryDate || matchedProd.createdAt || getTodayISO()).slice(0, 10);
+                      const shortId = String(matchedProd.id).replace(/-/g, '').slice(0, 5).toUpperCase();
+                      stockInv = {
+                        id: `auto-entry-${matchedProd.id}`,
+                        invoiceNo: `STK-${pDate.replace(/-/g, '').slice(2)}-${shortId}`,
+                        purchaseDate: pDate,
+                        createdAt: matchedProd.createdAt || n.timestamp || new Date().toISOString(),
+                        supplierName:
+                          matchedProd.supplierName ||
+                          (lang === 'bn' ? 'সরাসরি স্টক এন্ট্রি' : 'Direct Stock Entry'),
+                        supplierPhone: matchedProd.supplierPhone || '',
+                        items: [
+                          {
+                            id: `auto-item-${matchedProd.id}`,
+                            productId: matchedProd.id,
+                            productName: matchedProd.name || 'Product',
+                            sku: matchedProd.sku || '',
+                            brand: matchedProd.brand || '',
+                            model: matchedProd.model || '',
+                            color: (matchedProd.colors || []).filter(Boolean).join(', '),
+                            colorStocks: matchedProd.colorStocks,
+                            ram: matchedProd.ram || '',
+                            rom: matchedProd.rom || '',
+                            imeiOrSerial: matchedProd.imeiOrSerial || '',
+                            unit: matchedProd.unit || 'piece',
+                            qty,
+                            unitPrice,
+                            totalPrice: totalAmount,
+                          },
+                        ],
+                        subtotal: totalAmount,
+                        discount: 0,
+                        totalAmount,
+                        paidAmount: totalAmount,
+                        dueAmount: 0,
+                        paymentStatus: 'paid',
+                        paymentMethod: 'CASH',
+                        notes: matchedProd.notes || '',
+                      };
+                    }
+
+                    if (stockInv) {
+                      setAutoPrintStockInvoice(false);
+                      setActiveStockInvoice(stockInv);
+                    } else {
+                      setNotifPopup({
+                        expense: null,
+                        notification: n,
+                        detailsTab: 'stock',
+                        detailsLabel: lang === 'bn' ? 'স্টক পেজ দেখুন' : 'View Stock Page',
+                      });
+                    }
+                  }}
+                />
+              )}
+
               {activeTab === 'settings' && canAccessTab('settings', session.role, sessionPermissions) && (
                 <SettingsView
                   lang={lang}
@@ -2576,6 +3562,7 @@ export default function App() {
 
       <InvoiceModal
         invoice={activeInvoice}
+        products={products}
         onClose={() => {
           setActiveInvoice(null);
           setAutoPrintInvoice(false);
@@ -2587,8 +3574,19 @@ export default function App() {
         onAutoPrintHandled={() => setAutoPrintInvoice(false)}
       />
 
+      <EditInvoiceModal
+        invoice={editingInvoice}
+        lang={lang}
+        products={products}
+        customers={customers}
+        session={session}
+        onClose={() => setEditingInvoice(null)}
+        onSave={handleUpdateSale}
+      />
+
       <StockInvoiceModal
         invoice={activeStockInvoice}
+        products={products}
         onClose={() => {
           setActiveStockInvoice(null);
           setAutoPrintStockInvoice(false);
@@ -2597,6 +3595,17 @@ export default function App() {
         lang={lang}
         autoPrint={autoPrintStockInvoice}
         onAutoPrintHandled={() => setAutoPrintStockInvoice(false)}
+      />
+
+      <NotificationDetailModal
+        lang={lang}
+        expense={notifPopup?.expense || null}
+        notification={notifPopup?.notification || null}
+        detailsLabel={notifPopup?.detailsLabel}
+        onClose={() => setNotifPopup(null)}
+        onViewDetails={
+          notifPopup?.detailsTab ? () => setActiveTab(notifPopup.detailsTab!) : undefined
+        }
       />
 
       <PrintFallbackModal lang={lang} />

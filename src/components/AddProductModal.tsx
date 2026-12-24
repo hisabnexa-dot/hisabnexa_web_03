@@ -11,6 +11,10 @@ import {
   Sparkles,
   Camera,
   Loader2,
+  Plus,
+  User,
+  Phone,
+  Hash,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { Language, Product, ProductCategoryId, ProductUnit } from '../types';
@@ -22,8 +26,9 @@ import {
   RAM_OPTIONS,
   ROM_OPTIONS,
 } from '../data/electronicsCatalog';
-import { getTodayISO, PRODUCT_UNITS, roundStockQty, shiftISODate } from '../data/translations';
+import { formatCount, getTodayISO, PRODUCT_UNITS, roundStockQty } from '../data/translations';
 import { ensureUuid } from '../services/supabaseService';
+import { getColorSwatchClass, normalizeColorImeisMap } from '../utils/productDisplay';
 
 interface AddProductModalProps {
   isOpen: boolean;
@@ -45,7 +50,6 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
   existingProducts = [],
 }) => {
   const today = getTodayISO();
-  const yesterday = shiftISODate(today, -1);
 
   const [category, setCategory] = useState<ProductCategoryId>('mobile');
   const [entryDate, setEntryDate] = useState<string>(today);
@@ -54,6 +58,11 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
   const [ram, setRam] = useState<string>('');
   const [rom, setRom] = useState<string>('');
   const [colors, setColors] = useState<string[]>(['Black']);
+  const [colorStocks, setColorStocks] = useState<Record<string, string>>({ Black: '1' });
+  const [colorImeis, setColorImeis] = useState<Record<string, string[]>>({});
+  const [expandedImeiColors, setExpandedImeiColors] = useState<Record<string, boolean>>({});
+  const [supplierName, setSupplierName] = useState<string>('');
+  const [supplierPhone, setSupplierPhone] = useState<string>('');
   const [customColorInput, setCustomColorInput] = useState<string>('');
   const [customName, setCustomName] = useState<string>('');
   const [purchasePrice, setPurchasePrice] = useState<string>('');
@@ -66,11 +75,13 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
   const [barcode, setBarcode] = useState<string>('');
   const [imageUrl, setImageUrl] = useState<string>('');
   const [issue, setIssue] = useState<string>('');
+  const [customIssueInput, setCustomIssueInput] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [isSaving, setIsSaving] = useState<boolean>(false);
 
   // Camera & USB HID Scanner state
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [imeiScanTarget, setImeiScanTarget] = useState<{ color: string; index: number } | null>(null);
   const [scannerError, setScannerError] = useState('');
   const [scanNotice, setScanNotice] = useState<{
     type: 'success' | 'warning';
@@ -78,7 +89,10 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
   } | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const barcodeInputRef = useRef<HTMLInputElement | null>(null);
+  const imeiInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const handleBarcodeScannedRef = useRef<(raw: string) => void>(() => {});
+  const imeiScanTargetRef = useRef<{ color: string; index: number } | null>(null);
+  imeiScanTargetRef.current = imeiScanTarget;
 
   // Pickers (Screenshot 8 style)
   const [brandPickerOpen, setBrandPickerOpen] = useState(false);
@@ -95,7 +109,41 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
       setModel(editProduct.model);
       setRam(editProduct.ram || '');
       setRom(editProduct.rom || '');
-      setColors(editProduct.colors.length ? editProduct.colors : ['Black']);
+      const initialColors = editProduct.colors.length ? editProduct.colors : ['Black'];
+      setColors(initialColors);
+      const nextMap: Record<string, string> = {};
+      if (editProduct.colorStocks && Object.keys(editProduct.colorStocks).length > 0) {
+        initialColors.forEach((clr) => {
+          const matchKey = Object.keys(editProduct.colorStocks || {}).find(
+            (k) => k.trim().toLowerCase() === clr.trim().toLowerCase()
+          );
+          nextMap[clr] = matchKey !== undefined ? String(editProduct.colorStocks![matchKey]) : '0';
+        });
+      } else if (initialColors.length === 1) {
+        nextMap[initialColors[0]] = String(editProduct.stockQty);
+      } else {
+        initialColors.forEach((clr) => {
+          nextMap[clr] = '';
+        });
+      }
+      setColorStocks(nextMap);
+      const normalizedImeis = normalizeColorImeisMap(editProduct.colorImeis) || {};
+      const nextImeis: Record<string, string[]> = {};
+      const nextExpanded: Record<string, boolean> = {};
+      initialColors.forEach((clr) => {
+        const matchKey = Object.keys(normalizedImeis).find(
+          (k) => k.trim().toLowerCase() === clr.trim().toLowerCase()
+        );
+        if (matchKey && normalizedImeis[matchKey].length > 0) {
+          nextImeis[clr] = [...normalizedImeis[matchKey]];
+          nextExpanded[clr] = true;
+        }
+      });
+      setColorImeis(nextImeis);
+      setExpandedImeiColors(nextExpanded);
+      setSupplierName(editProduct.supplierName || '');
+      setSupplierPhone(editProduct.supplierPhone || '');
+      setCustomColorInput('');
       setCustomName(editProduct.name);
       setPurchasePrice(String(editProduct.purchasePrice));
       setSellingPrice(String(editProduct.sellingPrice));
@@ -107,6 +155,7 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
       setBarcode(editProduct.barcode || '');
       setImageUrl(editProduct.imageUrl || '');
       setIssue(editProduct.issue || '');
+      setCustomIssueInput('');
     } else {
       setCategory('mobile');
       setEntryDate(today);
@@ -115,6 +164,11 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
       setRam('');
       setRom('');
       setColors(['Black']);
+      setColorStocks({ Black: '1' });
+      setColorImeis({});
+      setExpandedImeiColors({});
+      setSupplierName('');
+      setSupplierPhone('');
       setCustomColorInput('');
       setCustomName('');
       setPurchasePrice('');
@@ -127,10 +181,12 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
       setBarcode('');
       setImageUrl('');
       setIssue('');
+      setCustomIssueInput('');
     }
     setErrorMsg('');
     setIsSaving(false);
     setScannerOpen(false);
+    setImeiScanTarget(null);
     setScannerError('');
     setScanNotice(null);
   }, [isOpen, editProduct, today, defaultLowStock]);
@@ -317,8 +373,20 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
             if (videoRef.current && videoRef.current.readyState >= 2) {
               const found = await detector.detect(videoRef.current);
               if (found && found.length > 0 && found[0].rawValue) {
-                const rawVal = String(found[0].rawValue).trim();
+                const rawVal = normalizeScanCode(String(found[0].rawValue).trim());
                 const fmt = String(found[0].format || '').toLowerCase();
+                const target = imeiScanTargetRef.current;
+                if (target && rawVal) {
+                  setColorImeis((prev) => {
+                    const nextArr = [...(prev[target.color] || [])];
+                    while (nextArr.length <= target.index) nextArr.push('');
+                    nextArr[target.index] = rawVal;
+                    return { ...prev, [target.color]: nextArr };
+                  });
+                  setImeiScanTarget(null);
+                  setScannerOpen(false);
+                  return;
+                }
                 setBarcode(rawVal);
                 setCodeType(fmt.includes('qr') ? 'qr' : 'barcode');
                 setScannerOpen(false);
@@ -369,24 +437,129 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
     return list.filter((m) => m.toLowerCase().includes(q));
   }, [category, brand, modelSearch]);
 
+  const syncTotalFromColorStocks = (nextColors: string[], nextMap: Record<string, string>) => {
+    if (nextColors.length === 0) return;
+    const hasAnyValue = nextColors.some((c) => String(nextMap[c] ?? '').trim() !== '');
+    if (!hasAnyValue) return;
+    const sum = nextColors.reduce((acc, c) => {
+      const n = Number(nextMap[c]);
+      return acc + (Number.isFinite(n) && n > 0 ? n : 0);
+    }, 0);
+    setStockQty(String(roundStockQty(sum)));
+  };
+
   const toggleColor = (colorId: string) => {
-    setColors((prev) =>
-      prev.includes(colorId) ? prev.filter((c) => c !== colorId) : [...prev, colorId]
-    );
+    setColors((prev) => {
+      const exists = prev.includes(colorId);
+      const nextColors = exists ? prev.filter((c) => c !== colorId) : [...prev, colorId];
+      setColorStocks((prevMap) => {
+        const nextMap = { ...prevMap };
+        if (exists) {
+          delete nextMap[colorId];
+        } else if (nextMap[colorId] === undefined) {
+          nextMap[colorId] = '1';
+        }
+        syncTotalFromColorStocks(nextColors, nextMap);
+        return nextMap;
+      });
+      if (exists) {
+        setColorImeis((prevImeis) => {
+          if (!(colorId in prevImeis)) return prevImeis;
+          const nextImeis = { ...prevImeis };
+          delete nextImeis[colorId];
+          return nextImeis;
+        });
+        setExpandedImeiColors((prevExp) => {
+          if (!(colorId in prevExp)) return prevExp;
+          const nextExp = { ...prevExp };
+          delete nextExp[colorId];
+          return nextExp;
+        });
+      }
+      return nextColors;
+    });
+  };
+
+  const handleAddCustomColor = () => {
+    const clean = customColorInput.trim();
+    if (!clean) return;
+    if (!colors.some((c) => c.toLowerCase() === clean.toLowerCase())) {
+      const nextColors = [...colors, clean];
+      setColors(nextColors);
+      setColorStocks((prevMap) => {
+        const nextMap = { ...prevMap, [clean]: prevMap[clean] ?? '1' };
+        syncTotalFromColorStocks(nextColors, nextMap);
+        return nextMap;
+      });
+    }
+    setCustomColorInput('');
+  };
+
+  const handleColorStockChange = (colorId: string, val: string) => {
+    setColorStocks((prevMap) => {
+      const nextMap = { ...prevMap, [colorId]: val };
+      syncTotalFromColorStocks(colors, nextMap);
+      return nextMap;
+    });
+  };
+
+  const getColorImeiSlotCount = (colorId: string): number => {
+    const n = Math.floor(Number(colorStocks[colorId]));
+    if (!Number.isFinite(n) || n <= 0) return 1;
+    return Math.min(100, n);
+  };
+
+  const handleColorImeiChange = (colorId: string, index: number, val: string) => {
+    setColorImeis((prev) => {
+      const nextArr = [...(prev[colorId] || [])];
+      while (nextArr.length <= index) nextArr.push('');
+      nextArr[index] = val;
+      return { ...prev, [colorId]: nextArr };
+    });
+  };
+
+  const toggleColorImeiPanel = (colorId: string) => {
+    setExpandedImeiColors((prev) => ({
+      ...prev,
+      [colorId]: !prev[colorId],
+    }));
+  };
+
+  const openImeiScanner = (colorId: string, index: number) => {
+    setScannerError('');
+    setImeiScanTarget({ color: colorId, index });
+    setScannerOpen(true);
+  };
+
+  const issueList = useMemo(
+    () =>
+      issue
+        .split(/[,;\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    [issue]
+  );
+
+  const toggleIssueTag = (tag: string) => {
+    const exists = issueList.some((t) => t.toLowerCase() === tag.toLowerCase());
+    const next = exists
+      ? issueList.filter((t) => t.toLowerCase() !== tag.toLowerCase())
+      : [...issueList, tag];
+    setIssue(next.join(', '));
+  };
+
+  const handleAddCustomIssue = () => {
+    const clean = customIssueInput.trim();
+    if (!clean) return;
+    if (!issueList.some((t) => t.toLowerCase() === clean.toLowerCase())) {
+      setIssue([...issueList, clean].join(', '));
+    }
+    setCustomIssueInput('');
   };
 
   const generatedName = useMemo(() => {
-    const base = [brand, model].filter(Boolean).join(' ').trim();
-    const specParts: string[] = [];
-    if (ram || rom) {
-      specParts.push([ram, rom].filter(Boolean).join('/'));
-    }
-    if (colors.length > 0) {
-      specParts.push(colors.join(', '));
-    }
-    if (!base) return '';
-    return specParts.length > 0 ? `${base} (${specParts.join(', ')})` : base;
-  }, [brand, model, ram, rom, colors]);
+    return [brand, model].filter(Boolean).join(' ').trim();
+  }, [brand, model]);
 
   if (!isOpen) return null;
 
@@ -425,8 +598,37 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
     }
 
     const allColors = [...colors];
-    if (customColorInput.trim() && !allColors.includes(customColorInput.trim())) {
-      allColors.push(customColorInput.trim());
+    const extraColor = customColorInput.trim();
+    if (extraColor && !allColors.some((c) => c.toLowerCase() === extraColor.toLowerCase())) {
+      allColors.push(extraColor);
+    }
+
+    const finalColorStocks: Record<string, number> = {};
+    let hasPerColorStock = false;
+    allColors.forEach((clr) => {
+      const raw = colorStocks[clr];
+      if (raw !== undefined && String(raw).trim() !== '') {
+        const n = Math.max(0, roundStockQty(Number(raw) || 0));
+        finalColorStocks[clr] = n;
+        hasPerColorStock = true;
+      }
+    });
+    if (allColors.length === 1 && !hasPerColorStock && qty > 0) {
+      finalColorStocks[allColors[0]] = qty;
+      hasPerColorStock = true;
+    }
+
+    const finalQty = hasPerColorStock
+      ? Math.max(
+          0,
+          roundStockQty(Object.values(finalColorStocks).reduce((s, n) => s + (Number(n) || 0), 0))
+        )
+      : qty;
+
+    const finalIssues = [...issueList];
+    const pendingIssue = customIssueInput.trim();
+    if (pendingIssue && !finalIssues.some((t) => t.toLowerCase() === pendingIssue.toLowerCase())) {
+      finalIssues.push(pendingIssue);
     }
 
     const trimmedCode = barcode.trim();
@@ -434,6 +636,38 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
       codeType !== 'none' && !trimmedCode
         ? `HN${entryDate.replace(/-/g, '').slice(2)}${Math.floor(1000 + Math.random() * 9000)}`
         : trimmedCode;
+
+    // Collect per-color IMEIs cleanly (optional) and merge into imeiOrSerial for cross-device sync
+    const finalColorImeis: Record<string, string[]> = {};
+    const collectedImeis: string[] = [];
+    const seenImeis = new Set<string>();
+    const addUniqueImei = (raw: string) => {
+      const clean = raw.trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (seenImeis.has(key)) return;
+      seenImeis.add(key);
+      collectedImeis.push(clean);
+    };
+    imeiOrSerial
+      .split(/[,;\n]+/)
+      .forEach((part) => addUniqueImei(part));
+
+    allColors.forEach((clr) => {
+      const rawList = colorImeis[clr];
+      if (!Array.isArray(rawList) || rawList.length === 0) return;
+      const slotLimit = getColorImeiSlotCount(clr);
+      const cleaned = rawList
+        .slice(0, Math.max(slotLimit, rawList.length))
+        .map((v) => String(v || '').trim())
+        .filter(Boolean);
+      if (cleaned.length > 0) {
+        const deduped = Array.from(new Set(cleaned));
+        finalColorImeis[clr] = deduped;
+        deduped.forEach(addUniqueImei);
+      }
+    });
+    const hasColorImeis = Object.keys(finalColorImeis).length > 0;
 
     const product: Product = {
       id: ensureUuid(editProduct?.id),
@@ -450,14 +684,18 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
       ram: ram || undefined,
       rom: rom || undefined,
       colors: allColors.length > 0 ? allColors : ['Black'],
-      imeiOrSerial: imeiOrSerial.trim() || undefined,
+      colorStocks: hasPerColorStock ? finalColorStocks : undefined,
+      colorImeis: hasColorImeis ? finalColorImeis : undefined,
+      supplierName: supplierName.trim() || undefined,
+      supplierPhone: supplierPhone.trim() || undefined,
+      imeiOrSerial: collectedImeis.join(', ') || undefined,
       purchasePrice: pPrice,
       sellingPrice: sPrice,
-      stockQty: qty,
+      stockQty: finalQty,
       lowStockThreshold: Math.max(0, roundStockQty(Number(lowStockThreshold) || defaultLowStock)),
       entryDate,
       imageUrl: imageUrl.trim() || undefined,
-      issue: issue.trim() || undefined,
+      issue: finalIssues.join(', ') || undefined,
       createdAt: editProduct?.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -542,77 +780,96 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
             </div>
           </div>
 
-          {/* Entry Date Card (এন্ট্রি তারিখ *) */}
-          <div className="bg-white border border-[#EFE3E4] rounded-2xl p-4 space-y-3">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-2 text-sm font-bold text-[#1F1214]">
-                <Calendar className="w-4 h-4 text-[#8C0D18]" />
-                <span>{lang === 'bn' ? 'এন্ট্রি তারিখ *' : 'Entry Date *'}</span>
+          {/* Entry Date Card (এন্ট্রি তারিখ *) — single clean clickable date picker */}
+          <div className="bg-white border border-[#EFE3E4] rounded-2xl p-4 flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-2 text-sm font-bold text-[#1F1214]">
+              <Calendar className="w-4 h-4 text-[#8C0D18]" />
+              <span>{lang === 'bn' ? 'এন্ট্রি তারিখ *' : 'Entry Date *'}</span>
+            </div>
+            <label className="relative inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-[#E7D7D8] bg-[#FCF7F7] hover:border-[#8C0D18] text-sm font-bold text-[#1F1214] cursor-pointer transition-colors">
+              <Calendar className="w-4 h-4 text-[#8C0D18] shrink-0" />
+              <span className="tabular-nums">{entryDate}</span>
+              <input
+                type="date"
+                value={entryDate}
+                onChange={(e) => e.target.value && setEntryDate(e.target.value)}
+                className="absolute inset-0 opacity-0 cursor-pointer"
+              />
+            </label>
+          </div>
+
+          {/* Optional Supplier Name & Phone Card */}
+          <div className="bg-white border border-[#EFE3E4] rounded-2xl p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs sm:text-sm font-bold text-[#1F1214]">
+                <User className="w-4 h-4 text-[#8C0D18]" />
+                <span>
+                  {lang === 'bn'
+                    ? 'সাপ্লায়ারের তথ্য (ঐচ্ছিক)'
+                    : 'Supplier Details (Optional)'}
+                </span>
               </div>
-              <span className="px-3 py-1 rounded-full border border-[#E7D7D8] bg-[#FCF7F7] text-xs font-semibold text-[#1F1214]">
-                {entryDate === today
-                  ? `${lang === 'bn' ? 'আজ' : 'Today'} (${entryDate})`
-                  : entryDate}
+              <span className="text-[11px] font-medium text-[#7D6669]">
+                {lang === 'bn' ? 'না দিলেও চলবে' : 'Optional'}
               </span>
             </div>
-
-            <div className="flex items-center gap-2 flex-wrap">
-              <button
-                type="button"
-                onClick={() => setEntryDate(today)}
-                className={`px-4 py-1.5 rounded-full text-xs font-semibold cursor-pointer border ${
-                  entryDate === today
-                    ? 'bg-[#8C0D18] text-white border-[#8C0D18]'
-                    : 'bg-white text-[#3D2C2E] border-[#E7D7D8]'
-                }`}
-              >
-                {lang === 'bn' ? 'আজকে' : 'Today'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setEntryDate(yesterday)}
-                className={`px-4 py-1.5 rounded-full text-xs font-semibold cursor-pointer border ${
-                  entryDate === yesterday
-                    ? 'bg-[#8C0D18] text-white border-[#8C0D18]'
-                    : 'bg-white text-[#3D2C2E] border-[#E7D7D8]'
-                }`}
-              >
-                {lang === 'bn' ? 'গতকাল' : 'Yesterday'}
-              </button>
-              <label className="relative px-4 py-1.5 rounded-full text-xs font-semibold cursor-pointer border bg-white text-[#3D2C2E] border-[#E7D7D8] hover:bg-[#FAF0F1]">
-                <span>{lang === 'bn' ? 'ক্যালেন্ডার' : 'Calendar'}</span>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="relative">
+                <User className="w-3.5 h-3.5 text-[#8C7577] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
-                  type="date"
-                  value={entryDate}
-                  onChange={(e) => e.target.value && setEntryDate(e.target.value)}
-                  className="absolute inset-0 opacity-0 cursor-pointer"
+                  type="text"
+                  value={supplierName}
+                  onChange={(e) => setSupplierName(e.target.value)}
+                  placeholder={
+                    lang === 'bn'
+                      ? 'সাপ্লায়ারের নাম লিখুন...'
+                      : 'Supplier name...'
+                  }
+                  className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#FCF9F9] border border-[#EFE3E4] text-sm focus:outline-none focus:border-[#8C0D18]"
                 />
-              </label>
+              </div>
+              <div className="relative">
+                <Phone className="w-3.5 h-3.5 text-[#8C7577] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="tel"
+                  value={supplierPhone}
+                  onChange={(e) => setSupplierPhone(e.target.value)}
+                  placeholder={
+                    lang === 'bn'
+                      ? 'সাপ্লায়ারের ফোন নম্বর...'
+                      : 'Supplier phone number...'
+                  }
+                  className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#FCF9F9] border border-[#EFE3E4] text-sm font-mono-num focus:outline-none focus:border-[#8C0D18]"
+                />
+              </div>
             </div>
           </div>
 
-          {/* Brand / Company Selector (কোম্পানির নাম সিলেক্ট করুন *) */}
+          {/* Brand / Company Selector (কোম্পানির নাম লিখুন বা লিস্ট থেকে বেছে নিন *) */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <button
-              type="button"
-              onClick={() => setBrandPickerOpen(true)}
-              className="w-full bg-white border border-[#EFE3E4] hover:border-[#8C0D18] rounded-2xl px-4 py-3.5 flex items-center justify-between gap-2 text-left cursor-pointer transition-colors"
-            >
-              <div className="min-w-0">
-                <div className="text-[11px] font-medium text-[#7D6669]">
-                  {lang === 'bn' ? 'কোম্পানির নাম সিলেক্ট করুন *' : 'Select Brand / Company *'}
-                </div>
-                <div className={`text-sm font-bold truncate ${brand ? 'text-[#1F1214]' : 'text-[#9B8587]'}`}>
-                  {brand || (lang === 'bn' ? 'ব্র্যান্ড বাছাই করুন' : 'Choose brand')}
-                </div>
+            <div className="bg-white border border-[#EFE3E4] focus-within:border-[#8C0D18] rounded-2xl px-4 py-2.5 flex items-center justify-between gap-2 transition-colors">
+              <div className="min-w-0 flex-1">
+                <label className="block text-[11px] font-medium text-[#7D6669]">
+                  {lang === 'bn' ? 'কোম্পানির নাম (লিখুন বা সিলেক্ট) *' : 'Brand / Company (Type or Select) *'}
+                </label>
+                <input
+                  type="text"
+                  value={brand}
+                  onChange={(e) => setBrand(e.target.value)}
+                  placeholder={lang === 'bn' ? 'যেমন: Samsung, Apple...' : 'e.g. Samsung, Apple...'}
+                  className="w-full text-sm font-bold text-[#1F1214] placeholder:text-[#9B8587] bg-transparent focus:outline-none"
+                />
               </div>
-              <span className="inline-flex items-center gap-1 text-xs font-bold text-[#8C0D18] shrink-0">
-                <span className="w-5 h-5 rounded-full bg-[#8C0D18] text-white flex items-center justify-center">
-                  <ChevronDown className="w-3.5 h-3.5" />
-                </span>
+              <button
+                type="button"
+                onClick={() => setBrandPickerOpen(true)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#FDF0F1] border border-[#EED3D5] text-xs font-bold text-[#8C0D18] hover:bg-[#FBE4E6] shrink-0 cursor-pointer"
+                title={lang === 'bn' ? 'লিস্ট থেকে বেছে নিন' : 'Choose from list'}
+              >
+                <ChevronDown className="w-3.5 h-3.5" />
                 <span>{lang === 'bn' ? 'লিস্ট' : 'List'}</span>
-              </span>
-            </button>
+              </button>
+            </div>
 
             {/* Model Selector (মডেল সিলেক্ট করুন *) */}
             <button
@@ -684,14 +941,14 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
             </div>
           )}
 
-          {/* Colors Multi-Select (কালার / রঙ সিলেক্ট করুন *) */}
-          <div>
-            <label className="block text-sm font-bold text-[#1F1214] mb-2">
+          {/* Colors Multi-Select + Per-Color Stock Inputs */}
+          <div className="bg-white border border-[#EFE3E4] rounded-2xl p-4 space-y-3">
+            <label className="block text-sm font-bold text-[#1F1214]">
               {lang === 'bn'
                 ? 'কালার / রঙ সিলেক্ট করুন * (একাধিক কালার দিতে পারবেন)'
                 : 'Select Color(s) * (Multi-select supported)'}
             </label>
-            <div className="flex flex-wrap gap-2 mb-2.5">
+            <div className="flex flex-wrap gap-2">
               {COLOR_OPTIONS.map((c) => {
                 const selected = colors.includes(c.id);
                 return (
@@ -699,15 +956,14 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
                     type="button"
                     key={c.id}
                     onClick={() => toggleColor(c.id)}
-                    className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-full text-xs font-semibold cursor-pointer border transition-colors ${
+                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer border transition-colors ${
                       selected
                         ? 'bg-[#FDF0F1] border-[#8C0D18] text-[#8C0D18]'
-                        : 'bg-white border-[#E7D7D8] text-[#3D2C2E] hover:bg-[#FAF7F7]'
+                        : 'bg-[#FAF7F7] border-[#E7D7D8] text-[#3D2C2E] hover:bg-[#FDF0F1]'
                     }`}
                   >
                     <span
-                      className="w-3.5 h-3.5 rounded-full border border-black/15 shrink-0"
-                      style={{ backgroundColor: c.hex }}
+                      className={`w-3 h-3 rounded-full border border-black/15 shrink-0 ${getColorSwatchClass(c.id)}`}
                     />
                     <span>{lang === 'bn' ? c.label : c.en}</span>
                   </button>
@@ -715,17 +971,192 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
               })}
             </div>
 
-            <input
-              type="text"
-              value={customColorInput}
-              onChange={(e) => setCustomColorInput(e.target.value)}
-              placeholder={
-                lang === 'bn'
-                  ? 'অন্যান্য কালার / রঙ লিখুন (ঐচ্ছিক)'
-                  : 'Custom color (optional)'
-              }
-              className="w-full px-4 py-2.5 rounded-xl bg-white border border-[#EFE3E4] text-sm focus:outline-none focus:border-[#8C0D18]"
-            />
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={customColorInput}
+                onChange={(e) => setCustomColorInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleAddCustomColor();
+                  }
+                }}
+                placeholder={
+                  lang === 'bn'
+                    ? 'অন্যান্য কালার / রঙ লিখুন (ঐচ্ছিক)'
+                    : 'Custom color (optional)'
+                }
+                className="flex-1 px-3.5 py-2 rounded-xl bg-[#FCF9F9] border border-[#EFE3E4] text-sm focus:outline-none focus:border-[#8C0D18]"
+              />
+              <button
+                type="button"
+                onClick={handleAddCustomColor}
+                className="inline-flex items-center gap-1 px-3.5 py-2 rounded-xl bg-[#8C0D18] hover:bg-[#700912] text-white text-xs font-bold cursor-pointer shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{lang === 'bn' ? 'যোগ' : 'Add'}</span>
+              </button>
+            </div>
+
+            {/* Per-Color Stock Quantity List (with expandable optional IMEI slots + scanner) */}
+            {colors.length > 0 && (
+              <div className="pt-2 border-t border-[#F3E9EA] space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-[#4B393B]">
+                    {lang === 'bn'
+                      ? 'প্রতিটি কালারের স্টক পরিমাণ লিখুন'
+                      : 'Enter stock quantity per color'}
+                  </span>
+                  <span className="font-bold text-[#8C0D18] tabular-nums">
+                    {lang === 'bn' ? 'মোট:' : 'Total:'} {stockQty || '0'}
+                  </span>
+                </div>
+                <div className="space-y-2.5">
+                  {colors.map((clr) => {
+                    const meta = COLOR_OPTIONS.find(
+                      (c) => c.id.toLowerCase() === clr.toLowerCase()
+                    );
+                    const isExpanded = Boolean(expandedImeiColors[clr]);
+                    const slotCount = getColorImeiSlotCount(clr);
+                    const currentImeis = colorImeis[clr] || [];
+                    const filledCount = currentImeis
+                      .slice(0, slotCount)
+                      .filter((v) => String(v || '').trim() !== '').length;
+                    return (
+                      <div
+                        key={clr}
+                        className="rounded-xl bg-[#FCF8F8] border border-[#EFE3E4] overflow-hidden"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className={`w-3.5 h-3.5 rounded-full border border-black/15 shrink-0 ${getColorSwatchClass(clr)}`}
+                            />
+                            <span className="text-xs sm:text-sm font-bold text-[#1F1214] truncate">
+                              {meta ? (lang === 'bn' ? meta.label : meta.en) : clr}
+                            </span>
+                            {filledCount > 0 && (
+                              <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded-full tabular-nums">
+                                {lang === 'bn'
+                                  ? `IMEI: ${formatCount(filledCount, lang)}`
+                                  : `IMEI: ${filledCount}`}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span className="text-[11px] font-semibold text-[#7D6669]">
+                              {lang === 'bn' ? 'স্টক:' : 'Qty:'}
+                            </span>
+                            <input
+                              type="number"
+                              step="any"
+                              min="0"
+                              value={colorStocks[clr] ?? ''}
+                              onChange={(e) => handleColorStockChange(clr, e.target.value)}
+                              placeholder="0"
+                              className="w-16 px-2 py-1 rounded-lg bg-white border border-[#E7D7D8] text-xs font-extrabold text-center tabular-nums focus:outline-none focus:border-[#8C0D18]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => toggleColorImeiPanel(clr)}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer transition-colors ${
+                                isExpanded
+                                  ? 'bg-[#8C0D18] text-white border-[#8C0D18]'
+                                  : 'bg-white text-[#8C0D18] border-[#EED3D5] hover:bg-[#FDF0F1]'
+                              }`}
+                            >
+                              <Hash className="w-3 h-3" />
+                              <span>{lang === 'bn' ? 'IMEI যোগ করুন' : 'Add IMEI'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => toggleColor(clr)}
+                              className="p-1 rounded-md text-[#8C7577] hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                              aria-label="Remove color"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {isExpanded && (
+                          <div className="px-3 pb-3 pt-2 border-t border-[#EFE3E4] bg-white space-y-2">
+                            <div className="flex items-center justify-between text-[11px] text-[#7D6669]">
+                              <span className="font-semibold">
+                                {lang === 'bn'
+                                  ? `${formatCount(slotCount, lang)}টি IMEI / সিরিয়াল বক্স (ঐচ্ছিক — স্ক্যানার বা টাইপ করুন)`
+                                  : `${slotCount} IMEI / Serial slot(s) (Optional — scan or type)`}
+                              </span>
+                            </div>
+                            <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
+                              {Array.from({ length: slotCount }).map((_, idx) => {
+                                const refKey = `${clr}__${idx}`;
+                                const isActiveScan =
+                                  scannerOpen &&
+                                  imeiScanTarget?.color === clr &&
+                                  imeiScanTarget?.index === idx;
+                                return (
+                                  <div key={refKey} className="flex items-center gap-2">
+                                    <span className="w-6 text-right text-[11px] font-bold text-[#8C0D18] tabular-nums shrink-0">
+                                      {formatCount(idx + 1, lang)}.
+                                    </span>
+                                    <input
+                                      ref={(el) => {
+                                        imeiInputRefs.current[refKey] = el;
+                                      }}
+                                      type="text"
+                                      value={currentImeis[idx] ?? ''}
+                                      onChange={(e) => handleColorImeiChange(clr, idx, e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          const nextKey = `${clr}__${idx + 1}`;
+                                          const nextEl = imeiInputRefs.current[nextKey];
+                                          if (nextEl) {
+                                            nextEl.focus();
+                                          }
+                                        }
+                                      }}
+                                      placeholder={
+                                        lang === 'bn'
+                                          ? `IMEI / সিরিয়াল #${formatCount(idx + 1, lang)}`
+                                          : `IMEI / Serial #${idx + 1}`
+                                      }
+                                      className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-[#FCF9F9] border border-[#E7D7D8] text-xs font-mono-num font-semibold text-[#1F1214] focus:outline-none focus:border-[#8C0D18]"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (isActiveScan) {
+                                          setScannerOpen(false);
+                                          setImeiScanTarget(null);
+                                        } else {
+                                          openImeiScanner(clr, idx);
+                                        }
+                                      }}
+                                      className={`p-1.5 rounded-lg border cursor-pointer shrink-0 transition-colors ${
+                                        isActiveScan
+                                          ? 'bg-[#8C0D18] text-white border-[#8C0D18]'
+                                          : 'bg-[#FDF0F1] text-[#8C0D18] border-[#EED3D5] hover:bg-[#FBE4E6]'
+                                      }`}
+                                      title={lang === 'bn' ? 'বারকোড স্ক্যান করুন' : 'Scan Barcode'}
+                                      aria-label={lang === 'bn' ? 'বারকোড স্ক্যান করুন' : 'Scan Barcode'}
+                                    >
+                                      <ScanBarcode className="w-4 h-4" />
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Pricing, Quantity, Unit & Low Stock Threshold */}
@@ -804,7 +1235,7 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
                 type="text"
                 value={customName}
                 onChange={(e) => setCustomName(e.target.value)}
-                placeholder={generatedName || 'e.g. Oppo Reno 12 (6GB/128GB, Black)'}
+                placeholder={generatedName || 'e.g. Oppo Reno 12'}
                 className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-[#EFE3E4] text-sm focus:outline-none focus:border-[#8C0D18]"
               />
             </div>
@@ -912,6 +1343,7 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
                     type="button"
                     onClick={() => {
                       setScannerError('');
+                      setImeiScanTarget(null);
                       setScannerOpen((v) => !v);
                     }}
                     className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#8C0D18] text-white text-xs font-bold hover:bg-[#700912] cursor-pointer"
@@ -933,7 +1365,7 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
                   </div>
                 )}
 
-                {scannerOpen && (
+                {scannerOpen && !imeiScanTarget && (
                   <div className="rounded-xl border border-[#EFE3E4] bg-black/90 p-3 space-y-2 text-white">
                     <div className="flex items-center justify-between text-xs">
                       <span>
@@ -1013,7 +1445,7 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
             )}
           </div>
 
-          {/* Product Issue / Condition Field */}
+          {/* Product Issue / Condition Field (Quick chips + Custom Issue Add) */}
           <div className="bg-white border border-[#EFE3E4] rounded-2xl p-4 space-y-2.5">
             <label className="block text-xs font-bold text-[#4B393B]">
               {lang === 'bn'
@@ -1022,34 +1454,75 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
             </label>
             <div className="flex flex-wrap gap-1.5">
               {(lang === 'bn'
-                ? ['বক্স নেই', 'ডিসপ্লে ইস্যু', 'ব্যাটারি ইস্যু', 'স্ক্র্যাচ / দাগ', 'ওয়ারেন্টি ক্লেইম']
-                : ['No Box', 'Display Issue', 'Battery Issue', 'Scratch / Dent', 'Warranty Claim']
-              ).map((tag) => (
-                <button
-                  type="button"
-                  key={tag}
-                  onClick={() => setIssue(issue === tag ? '' : tag)}
-                  className={`px-3 py-1 rounded-full text-xs font-semibold cursor-pointer border ${
-                    issue === tag
-                      ? 'bg-amber-100 border-amber-400 text-amber-900'
-                      : 'bg-[#FAF7F7] border-[#E7D7D8] text-[#4B393B] hover:bg-[#FDF0F1]'
-                  }`}
-                >
-                  {tag}
-                </button>
-              ))}
+                ? ['বক্স নেই', 'ডিসপ্লে ইস্যু', 'ব্যাটারি ইস্যু', 'স্ক্র্যাচ / দাগ', 'ওয়ারেন্টি ক্লেইম', 'চার্জার নেই']
+                : ['No Box', 'Display Issue', 'Battery Issue', 'Scratch / Dent', 'Warranty Claim', 'No Charger']
+              ).map((tag) => {
+                const selected = issueList.some((t) => t.toLowerCase() === tag.toLowerCase());
+                return (
+                  <button
+                    type="button"
+                    key={tag}
+                    onClick={() => toggleIssueTag(tag)}
+                    className={`px-3 py-1 rounded-full text-xs font-semibold cursor-pointer border ${
+                      selected
+                        ? 'bg-amber-100 border-amber-400 text-amber-900'
+                        : 'bg-[#FAF7F7] border-[#E7D7D8] text-[#4B393B] hover:bg-[#FDF0F1]'
+                    }`}
+                  >
+                    {tag}
+                  </button>
+                );
+              })}
             </div>
-            <input
-              type="text"
-              value={issue}
-              onChange={(e) => setIssue(e.target.value)}
-              placeholder={
-                lang === 'bn'
-                  ? 'যেমন: ডিসপ্লে হালকা দাগ, চার্জার নেই ইত্যাদি লিখুন...'
-                  : 'Describe any defect, missing accessory, or issue...'
-              }
-              className="w-full px-3.5 py-2.5 rounded-xl bg-[#FCF9F9] border border-[#EFE3E4] text-sm focus:outline-none focus:border-[#8C0D18]"
-            />
+
+            {issueList.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {issueList.map((tag) => (
+                  <span
+                    key={tag}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-50 border border-amber-300 text-amber-900 text-xs font-semibold"
+                  >
+                    <span>{tag}</span>
+                    <button
+                      type="button"
+                      onClick={() => toggleIssueTag(tag)}
+                      className="text-amber-700 hover:text-red-600 cursor-pointer"
+                      aria-label="Remove issue"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={customIssueInput}
+                onChange={(e) => setCustomIssueInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleAddCustomIssue();
+                  }
+                }}
+                placeholder={
+                  lang === 'bn'
+                    ? 'অন্য কোনো সমস্যা লিখুন ও যোগ করুন...'
+                    : 'Type a custom issue and add...'
+                }
+                className="flex-1 px-3.5 py-2 rounded-xl bg-[#FCF9F9] border border-[#EFE3E4] text-sm focus:outline-none focus:border-[#8C0D18]"
+              />
+              <button
+                type="button"
+                onClick={handleAddCustomIssue}
+                className="inline-flex items-center gap-1 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{lang === 'bn' ? 'যোগ করুন' : 'Add'}</span>
+              </button>
+            </div>
           </div>
 
           {/* Footer Buttons */}
@@ -1264,6 +1737,44 @@ export const AddProductModal: React.FC<AddProductModalProps> = ({
               >
                 {lang === 'bn' ? 'বাতিল' : 'Cancel'}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Camera Scanner Modal for Per-Color IMEI Barcode Scanning */}
+      {scannerOpen && imeiScanTarget && (
+        <div className="fixed inset-0 z-[70] bg-black/70 flex items-center justify-center p-4">
+          <div className="bg-[#1A1213] text-white w-full max-w-md rounded-2xl border border-white/15 shadow-2xl p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-sm font-bold truncate">
+                {lang === 'bn'
+                  ? `IMEI স্ক্যান করুন — ${imeiScanTarget.color} #${formatCount(imeiScanTarget.index + 1, lang)}`
+                  : `Scan IMEI — ${imeiScanTarget.color} #${imeiScanTarget.index + 1}`}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setScannerOpen(false);
+                  setImeiScanTarget(null);
+                }}
+                className="p-1.5 rounded-full bg-white/10 hover:bg-white/20 cursor-pointer"
+                aria-label="Close scanner"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <video
+              ref={videoRef}
+              muted
+              playsInline
+              className="w-full max-h-60 rounded-xl object-cover bg-black"
+            />
+            <div className="text-[11px] text-white/75">
+              {scannerError ||
+                (lang === 'bn'
+                  ? 'ক্যামেরার সামনে IMEI বারকোডটি ধরুন। স্ক্যান হলে স্বয়ংক্রিয়ভাবে বসে যাবে।'
+                  : 'Hold the IMEI barcode in front of the camera. It will auto-fill when detected.')}
             </div>
           </div>
         </div>
